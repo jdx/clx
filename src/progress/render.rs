@@ -13,9 +13,9 @@ use super::flex::flex;
 use super::job::ProgressJob;
 use super::output::{ProgressOutput, output};
 use super::state::{
-    CRAMPED_VIEWPORT, FRAME_TRUNCATED, JOBS, LAST_OUTPUT, LINES, REFRESH_LOCK, RENDER_CTX, STARTED,
-    STOPPING, SyncUpdate, TERA, TERM_LOCK, erase_rows_above, is_disabled, is_paused,
-    reset_viewport, term, update_osc_progress,
+    CRAMPED_VIEWPORT, FRAME_TRUNCATED, JOBS, LAST_OUTPUT, REFRESH_LOCK, RENDER_CTX, SCREEN_FRAME,
+    STARTED, STOPPING, SyncUpdate, TERA, TERM_LOCK, erase_frame, is_disabled, is_paused, term,
+    update_osc_progress,
 };
 
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(100);
@@ -29,9 +29,9 @@ struct TerminalResizeState {
 #[derive(Debug, PartialEq, Eq)]
 enum ResizeAction {
     None,
-    ClearAndDefer,
+    EraseAndDefer,
     Defer,
-    ClearAndRender,
+    EraseAndRender,
 }
 
 impl TerminalResizeState {
@@ -51,10 +51,10 @@ impl TerminalResizeState {
             self.size = Some(size);
             if any_running {
                 self.changed_at = Some(now);
-                return ResizeAction::ClearAndDefer;
+                return ResizeAction::EraseAndDefer;
             }
             self.changed_at = None;
-            return ResizeAction::ClearAndRender;
+            return ResizeAction::EraseAndRender;
         }
 
         if let Some(changed_at) = self.changed_at {
@@ -62,7 +62,7 @@ impl TerminalResizeState {
                 return ResizeAction::Defer;
             }
             self.changed_at = None;
-            return ResizeAction::ClearAndRender;
+            return ResizeAction::EraseAndRender;
         }
 
         ResizeAction::None
@@ -193,7 +193,7 @@ pub(crate) fn process_flex_output(output: &str) -> String {
 pub(crate) fn write_frame(output: &str, frame: &RenderedFrame) -> Result<bool> {
     let jobs = &frame.jobs;
     let term = term();
-    let mut lines = LINES.lock().unwrap();
+    let mut screen = SCREEN_FRAME.lock().unwrap();
 
     let _guard = TERM_LOCK.lock().unwrap();
 
@@ -201,20 +201,19 @@ pub(crate) fn write_frame(output: &str, frame: &RenderedFrame) -> Result<bool> {
     let any_running = jobs.iter().any(|job| job.is_running());
     let resize_action = TERMINAL_RESIZE_STATE.lock().unwrap().update(
         term_size,
-        *lines > 0,
+        screen.is_some(),
         any_running,
         Instant::now(),
     );
     match resize_action {
-        ResizeAction::ClearAndDefer => {
+        ResizeAction::EraseAndDefer => {
             let _sync = SyncUpdate::begin();
-            reset_viewport(term, term_size.0 as usize)?;
+            erase_frame(term, &mut screen)?;
             term.hide_cursor()?;
-            *lines = 0;
             return Ok(false);
         }
         ResizeAction::Defer => return Ok(false),
-        ResizeAction::None | ResizeAction::ClearAndRender => {}
+        ResizeAction::None | ResizeAction::EraseAndRender => {}
     }
 
     let (term_height, term_width) = term_size;
@@ -229,15 +228,14 @@ pub(crate) fn write_frame(output: &str, frame: &RenderedFrame) -> Result<bool> {
             Some(fit) => fit,
             None => {
                 // Not even one job fits, e.g. a single job that wraps to more
-                // rows than the terminal has. Reset the visible viewport once
+                // rows than the terminal has. Erase the old frame once
                 // and suppress output until a frame fits again.
                 let first_cramped =
                     !CRAMPED_VIEWPORT.swap(true, std::sync::atomic::Ordering::Relaxed);
-                if *lines > 0 && first_cramped {
+                if screen.is_some() && first_cramped {
                     let _sync = SyncUpdate::begin();
-                    reset_viewport(term, term_height)?;
+                    erase_frame(term, &mut screen)?;
                     term.hide_cursor()?;
-                    *lines = 0;
                 }
                 return Ok(false);
             }
@@ -246,29 +244,18 @@ pub(crate) fn write_frame(output: &str, frame: &RenderedFrame) -> Result<bool> {
         (output.into(), false)
     };
     let output = output.as_ref();
-    let output_height = rendered_height(output, term_width);
 
     CRAMPED_VIEWPORT.store(false, std::sync::atomic::Ordering::Relaxed);
     let _sync = SyncUpdate::begin();
-    if resize_action == ResizeAction::ClearAndRender {
-        // A terminal can reflow the old frame before clx observes its new
-        // dimensions, moving some of that frame into inaccessible scrollback.
-        // Reset the visible viewport so the replacement always starts from a
-        // known position.
-        reset_viewport(term, term_height)?;
-        *lines = 0;
-    } else if *lines > 0 {
-        erase_rows_above(term, *lines)?;
-    }
+    erase_frame(term, &mut screen)?;
 
     if !output.is_empty() {
         diagnostics::log_frame(output, jobs);
         term.hide_cursor()?;
         term.write_line(output)?;
 
-        *lines = output_height.max(1);
+        *screen = Some(output.to_string());
     } else {
-        *lines = 0;
         term.show_cursor()?;
     }
     FRAME_TRUNCATED.store(truncated, std::sync::atomic::Ordering::Relaxed);
@@ -381,12 +368,12 @@ pub fn refresh() -> Result<bool> {
 
     // Smart refresh: skip terminal write if output unchanged and no spinners animating
     let last_output = LAST_OUTPUT.lock().unwrap();
-    let lines = *LINES.lock().unwrap();
+    let on_screen = SCREEN_FRAME.lock().unwrap().is_some();
     if final_frame_is_visible(
         any_running,
         &final_output,
         &last_output,
-        lines,
+        on_screen,
         FRAME_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed),
         viewport_resized(),
     ) {
@@ -428,7 +415,7 @@ pub fn refresh_once() -> Result<()> {
 pub(crate) fn refresh_once_locked() -> Result<()> {
     // The background refresh can finish after a terminal status update wakes it
     // but before that update reaches its synchronous refresh. In that case the
-    // final frame is already visible and finish_frame() has reset LINES, so a
+    // final frame is already visible and finish_frame() has reset SCREEN_FRAME, so a
     // late write would append a duplicate instead of replacing the frame.
     if !*STARTED.lock().unwrap() {
         return Ok(());
@@ -441,7 +428,7 @@ pub(crate) fn refresh_once_locked() -> Result<()> {
         any_running,
         &final_output,
         &LAST_OUTPUT.lock().unwrap(),
-        *LINES.lock().unwrap(),
+        SCREEN_FRAME.lock().unwrap().is_some(),
         FRAME_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed),
         viewport_resized(),
     ) {
@@ -469,11 +456,11 @@ fn final_frame_is_visible(
     any_running: bool,
     output: &str,
     last_output: &str,
-    lines: usize,
+    on_screen: bool,
     truncated: bool,
     resized: bool,
 ) -> bool {
-    !any_running && lines > 0 && output == last_output && !truncated && !resized
+    !any_running && on_screen && output == last_output && !truncated && !resized
 }
 
 /// Indents a string with wrapping support.
@@ -779,26 +766,26 @@ mod tests {
     #[test]
     fn settled_frame_is_not_redrawn() {
         assert!(final_frame_is_visible(
-            false, "frame", "frame", 30, false, false
+            false, "frame", "frame", true, false, false
         ));
         // Spinners animate while a job runs.
         assert!(!final_frame_is_visible(
-            true, "frame", "frame", 30, false, false
+            true, "frame", "frame", true, false, false
         ));
         assert!(!final_frame_is_visible(
-            false, "new", "frame", 30, false, false
+            false, "new", "frame", true, false, false
         ));
         // Nothing is on screen (e.g. after a resize cleared it).
         assert!(!final_frame_is_visible(
-            false, "frame", "frame", 0, false, false
+            false, "frame", "frame", false, false, false
         ));
         // The terminal changed size since the frame was drawn.
         assert!(!final_frame_is_visible(
-            false, "frame", "frame", 30, false, true
+            false, "frame", "frame", true, false, true
         ));
         // The screen shows a cut running frame, not the settled one.
         assert!(!final_frame_is_visible(
-            false, "frame", "frame", 30, true, false
+            false, "frame", "frame", true, true, false
         ));
     }
 
@@ -818,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn active_resize_clears_then_waits_for_the_size_to_settle() {
+    fn active_resize_erases_then_waits_for_the_size_to_settle() {
         let mut state = TerminalResizeState::default();
         let start = Instant::now();
 
@@ -828,7 +815,7 @@ mod tests {
         );
         assert_eq!(
             state.update((24, 60), true, true, start),
-            ResizeAction::ClearAndDefer
+            ResizeAction::EraseAndDefer
         );
         assert_eq!(
             state.update(
@@ -841,7 +828,7 @@ mod tests {
         );
         assert_eq!(
             state.update((24, 60), false, true, start + RESIZE_SETTLE_TIME),
-            ResizeAction::ClearAndRender
+            ResizeAction::EraseAndRender
         );
     }
 }

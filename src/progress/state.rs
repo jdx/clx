@@ -14,7 +14,7 @@ use console::Term;
 
 use super::job::ProgressJob;
 use super::output::{ProgressOutput, output};
-use super::render::{refresh, refresh_once_locked, reset_terminal_resize_state};
+use super::render::{refresh, refresh_once_locked, rendered_height, reset_terminal_resize_state};
 
 // =============================================================================
 // Environment Variable Controls
@@ -51,9 +51,6 @@ pub fn is_disabled() -> bool {
 // =============================================================================
 // Global Statics
 // =============================================================================
-
-/// Number of terminal lines currently occupied by progress output.
-pub(crate) static LINES: Mutex<usize> = Mutex::new(0);
 
 /// Global terminal lock for synchronizing output operations.
 pub static TERM_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -149,6 +146,12 @@ pub static STARTED: Mutex<bool> = Mutex::new(false);
 
 /// Whether progress rendering is temporarily paused.
 static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// The frame on screen, directly above the cursor, or `None` when there is none.
+///
+/// The text is kept, not just its height, because the terminal rewraps it when
+/// its width changes.
+pub(crate) static SCREEN_FRAME: Mutex<Option<String>> = Mutex::new(None);
 
 /// Collection of all top-level progress jobs.
 pub(crate) static JOBS: Mutex<Vec<Arc<ProgressJob>>> = Mutex::new(vec![]);
@@ -338,7 +341,7 @@ fn start() {
                 }
                 Err(err) => {
                     eprintln!("clx: {err:?}");
-                    *LINES.lock().unwrap() = 0;
+                    *SCREEN_FRAME.lock().unwrap() = None;
                     CRAMPED_VIEWPORT.store(false, Ordering::Relaxed);
                     let _ = term().show_cursor();
                 }
@@ -456,30 +459,31 @@ pub(crate) fn erase_rows_above(term: &Term, rows: usize) -> std::io::Result<()> 
     term.write_str(&seq)
 }
 
-/// Blanks the visible viewport and homes the cursor without `ESC[2J`, which
-/// tmux (`scroll-on-clear`) moves into scrollback.
-pub(crate) fn reset_viewport(term: &Term, term_height: usize) -> std::io::Result<()> {
-    let mut seq = String::from("\x1b[H");
-    for _ in 0..term_height.saturating_sub(1) {
-        seq.push_str("\x1b[2K\x1b[1B");
+/// Erases the frame on screen, if any, and leaves the cursor where it started.
+///
+/// Only the frame's own rows are erased, at the height they have now that the
+/// terminal may have rewrapped them. The rows above belong to the user: a pane
+/// that grows can pull them back out of scrollback, and erasing them would lose
+/// them for good.
+pub(crate) fn erase_frame(term: &Term, frame: &mut Option<String>) -> std::io::Result<()> {
+    if let Some(frame) = frame.take() {
+        let width = term.size().1 as usize;
+        erase_rows_above(term, rendered_height(&frame, width).max(1))?;
     }
-    seq.push_str("\x1b[2K\x1b[H");
-    term.write_str(&seq)
+    Ok(())
 }
 
 /// Clears the progress display from the terminal.
 pub(crate) fn clear() -> crate::Result<()> {
     let term = term();
-    let mut lines = LINES.lock().unwrap();
+    let mut screen = SCREEN_FRAME.lock().unwrap();
     if renders_to_terminal() {
         let _guard = TERM_LOCK.lock().unwrap();
         let _sync = SyncUpdate::begin();
-        if *lines > 0 {
-            erase_rows_above(term, *lines)?;
-        }
+        erase_frame(term, &mut screen)?;
         term.show_cursor()?;
     }
-    *lines = 0;
+    *screen = None;
     CRAMPED_VIEWPORT.store(false, Ordering::Relaxed);
     Ok(())
 }
@@ -487,13 +491,13 @@ pub(crate) fn clear() -> crate::Result<()> {
 /// Leaves the final frame visible and restores the cursor below it.
 pub(crate) fn finish_frame() -> crate::Result<()> {
     let term = term();
-    let mut lines = LINES.lock().unwrap();
+    let mut screen = SCREEN_FRAME.lock().unwrap();
     if renders_to_terminal() {
         let _guard = TERM_LOCK.lock().unwrap();
         let _sync = SyncUpdate::begin();
         term.show_cursor()?;
     }
-    *lines = 0;
+    *screen = None;
     CRAMPED_VIEWPORT.store(false, Ordering::Relaxed);
     Ok(())
 }
