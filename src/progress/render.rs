@@ -278,15 +278,26 @@ fn line_height(line: &str, width: usize) -> usize {
     }
     let mut rows = 1;
     let mut column = 0;
+    let mut place = |cells: usize| {
+        if column > 0 && cells > 0 && column + cells > width {
+            rows += 1;
+            column = 0;
+        }
+        column += cells;
+    };
     for glyph in console::strip_ansi_codes(line).graphemes(true) {
         // Measured as a whole, so an emoji built from several characters counts
         // once, while a joiner between characters that stay separate does not.
         let glyph_width = console::measure_text_width(glyph);
-        if column > 0 && column + glyph_width > width {
-            rows += 1;
-            column = 0;
+        if glyph_width <= width {
+            place(glyph_width);
+        } else {
+            // A cluster wider than the whole row is split between its
+            // characters, such as a halfwidth kana and its voicing mark.
+            for c in glyph.chars() {
+                place(console::measure_text_width(c.encode_utf8(&mut [0; 4])));
+            }
         }
-        column += glyph_width;
     }
     rows
 }
@@ -640,6 +651,9 @@ mod tests {
         // Emoji presentation sequences are two columns wide.
         assert_eq!(rendered_height(&"❤️".repeat(11), 20), 2);
         assert_eq!(rendered_height(&"☁️".repeat(11), 20), 2);
+        // One cluster of two columns, split when the row holds only one.
+        assert_eq!(rendered_height("ｶﾞ", 1), 2);
+        assert_eq!(rendered_height("ｶﾞ", 2), 1);
         // The joiner does not combine letters, so all 82 columns count.
         assert_eq!(rendered_height(&"a\u{200d}b".repeat(41), 80), 2);
     }
