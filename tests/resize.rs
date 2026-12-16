@@ -198,6 +198,96 @@ fn tmux_growing_a_pane_keeps_scrollback() {
 }
 
 #[test]
+fn tmux_wrapped_child_scenario() {
+    if std::env::var_os("CLX_TMUX_WRAPPED_SCENARIO").is_none() {
+        return;
+    }
+
+    use clx::progress::{ProgressJobBuilder, set_interval};
+
+    set_interval(Duration::from_millis(25));
+    let _long = ProgressJobBuilder::new()
+        .body(format!("WRAP_HEAD {} WRAP_TAIL", "x".repeat(90)))
+        .start();
+    let _short = ProgressJobBuilder::new().body("WRAP_AFTER").start();
+    thread::sleep(Duration::from_secs(30));
+
+    std::process::exit(0);
+}
+
+#[test]
+fn tmux_rewrapping_a_frame_keeps_scrollback() {
+    let Some(tmux) = std::env::var_os("CLX_TMUX_BIN") else {
+        return;
+    };
+
+    let socket = format!("clx-wrap-test-{}", std::process::id());
+    let session = "clx-wrap";
+    let test_binary = std::env::current_exe().expect("current_exe");
+    let child_command = format!(
+        "seq -f HIST-%g 1 200; env CLX_TMUX_WRAPPED_SCENARIO=1 {} --exact tmux_wrapped_child_scenario --nocapture",
+        test_binary.display()
+    );
+    let cleanup = TmuxCleanup {
+        binary: tmux.clone(),
+        socket: socket.clone(),
+    };
+
+    let status = Command::new(&tmux)
+        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d"])
+        .args(["-x", "120", "-y", "24", "-s", session, &child_command])
+        .status()
+        .expect("start tmux");
+    assert!(status.success(), "tmux new-session failed");
+    assert_history_and_frame(&tmux, &socket, session);
+
+    // The long line takes one row at 120 columns, three at 50 and two at 70.
+    for columns in [50, 120, 70, 50, 120] {
+        resize_tmux(&tmux, &socket, session, columns);
+        // Wait out the settle time so every width gets its own redraw.
+        thread::sleep(Duration::from_millis(500));
+        assert_history_and_frame(&tmux, &socket, session);
+    }
+
+    drop(cleanup);
+}
+
+/// Waits until history holds every `HIST-` line followed by exactly one copy of
+/// the wrapped frame. An erase that is too tall loses history lines; one that is
+/// too short leaves part of the old frame behind.
+fn assert_history_and_frame(tmux: &std::ffi::OsStr, socket: &str, session: &str) {
+    let mut expected: Vec<String> = (1..=200).map(|i| format!("HIST-{i}")).collect();
+    expected.push(format!("WRAP_HEAD {} WRAP_TAIL", "x".repeat(90)));
+    expected.push("WRAP_AFTER".to_string());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // `-J` joins the rows of a wrapped line back together.
+        let output = Command::new(tmux)
+            .args(["-L", socket, "capture-pane", "-p", "-J", "-S", "-"])
+            .args(["-t", session])
+            .output()
+            .expect("capture tmux history");
+        assert!(output.status.success(), "tmux capture-pane failed");
+        let history = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = history
+            .lines()
+            .map(str::trim_end)
+            // The test harness announces the child scenario before it starts.
+            .filter(|line| !line.is_empty() && *line != "running 1 test")
+            .collect();
+        if lines == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "history or frame is wrong:\n{history}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
 fn resize_erases_a_frame_that_outgrows_the_viewport() {
     let pair = native_pty_system()
         .openpty(PtySize {
