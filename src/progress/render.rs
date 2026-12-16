@@ -637,6 +637,9 @@ mod tests {
         assert_eq!(rendered_height(&"界".repeat(21), 21), 3);
         assert_eq!(rendered_height(&"界".repeat(20), 21), 2);
         assert_eq!(rendered_height("a👩\u{200d}💻", 3), 1);
+        // Emoji presentation sequences are two columns wide.
+        assert_eq!(rendered_height(&"❤️".repeat(11), 20), 2);
+        assert_eq!(rendered_height(&"☁️".repeat(11), 20), 2);
         // The joiner does not combine letters, so all 82 columns count.
         assert_eq!(rendered_height(&"a\u{200d}b".repeat(41), 80), 2);
     }
