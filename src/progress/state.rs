@@ -466,9 +466,11 @@ pub(crate) fn erase_rows_above(term: &Term, rows: usize) -> std::io::Result<()> 
 /// that grows can pull them back out of scrollback, and erasing them would lose
 /// them for good.
 pub(crate) fn erase_frame(term: &Term, frame: &mut Option<String>) -> std::io::Result<()> {
-    if let Some(frame) = frame.take() {
+    if let Some(text) = frame.as_deref() {
         let width = term.size().1 as usize;
-        erase_rows_above(term, rendered_height(&frame, width).max(1))?;
+        erase_rows_above(term, rendered_height(text, width).max(1))?;
+        // Forgotten only once erased, so a failed write can be tried again.
+        *frame = None;
     }
     Ok(())
 }
