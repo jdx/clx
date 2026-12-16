@@ -80,7 +80,7 @@ fn tmux_resize_keeps_one_copy_of_each_progress_row() {
     let test_binary = std::env::current_exe().expect("current_exe");
     let child_command = format!(
         "env CLX_TMUX_RESIZE_SCENARIO=1 {} --exact tmux_resize_child_scenario --nocapture",
-        test_binary.display()
+        shell_quote(&test_binary)
     );
     let cleanup = TmuxCleanup {
         binary: tmux.clone(),
@@ -133,7 +133,7 @@ fn tmux_growing_a_pane_keeps_scrollback() {
     let test_binary = std::env::current_exe().expect("current_exe");
     let child_command = format!(
         "seq -f HIST-%g 1 200; env CLX_TMUX_RESIZE_SCENARIO=1 {} --exact tmux_resize_child_scenario --nocapture",
-        test_binary.display()
+        shell_quote(&test_binary)
     );
     let cleanup = TmuxCleanup {
         binary: tmux.clone(),
@@ -226,7 +226,7 @@ fn tmux_rewrapping_a_frame_keeps_scrollback() {
     let test_binary = std::env::current_exe().expect("current_exe");
     let child_command = format!(
         "seq -f HIST-%g 1 200; env CLX_TMUX_WRAPPED_SCENARIO=1 {} --exact tmux_wrapped_child_scenario --nocapture",
-        test_binary.display()
+        shell_quote(&test_binary)
     );
     let cleanup = TmuxCleanup {
         binary: tmux.clone(),
@@ -497,6 +497,11 @@ fn stop_restores_cursor_after_cramped_viewport_suppression() {
         "stop did not restore cursor visibility after viewport suppression: {}",
         String::from_utf8_lossy(&stopped).escape_debug()
     );
+}
+
+/// Quotes a path for the shell tmux runs its command through.
+fn shell_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 struct TmuxCleanup {

@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use tera::{Context, Tera};
+use unicode_width::UnicodeWidthChar;
 
 use crate::{Result, style};
 
@@ -268,13 +269,28 @@ pub(crate) fn rendered_height(output: &str, width: usize) -> usize {
 }
 
 /// Rows a single line occupies, counting an empty line as one row.
+///
+/// A terminal never splits a wide character across rows: one that does not fit
+/// in the last column starts the next row, leaving that column blank.
 fn line_height(line: &str, width: usize) -> usize {
-    let visible_width = console::measure_text_width(line).max(1);
     if width == 0 {
-        1
-    } else {
-        (visible_width - 1).checked_div(width).unwrap_or(0) + 1
+        return 1;
     }
+    let mut rows = 1;
+    let mut column = 0;
+    let mut joined = false;
+    for c in console::strip_ansi_codes(line).chars() {
+        // A character after a zero-width joiner is drawn as part of the one
+        // before it.
+        let char_width = if joined { 0 } else { c.width().unwrap_or(0) };
+        joined = c == '\u{200d}';
+        if column > 0 && column + char_width > width {
+            rows += 1;
+            column = 0;
+        }
+        column += char_width;
+    }
+    rows
 }
 
 /// Cuts a running frame to at most `term_height - 1` rows, ending it with a
@@ -615,6 +631,14 @@ mod tests {
         let output = format!("\x1b[31m{}\x1b[0m", "x".repeat(20));
 
         assert_eq!(rendered_height(&output, 20), 1);
+    }
+
+    #[test]
+    fn rendered_height_does_not_split_wide_characters() {
+        // Ten fit on each row of 21 columns, leaving one column blank.
+        assert_eq!(rendered_height(&"界".repeat(21), 21), 3);
+        assert_eq!(rendered_height(&"界".repeat(20), 21), 2);
+        assert_eq!(rendered_height("a👩\u{200d}💻", 3), 1);
     }
 
     #[test]
