@@ -636,7 +636,7 @@ impl ProgressJob {
 
         // Redraw the frame below the log line.
         // Skip if the background thread has exited (STARTED=false): in that
-        // case pause() did not clear() so LINES is stale, and calling
+        // case pause() did not clear() so SCREEN_FRAME is stale, and calling
         // write_frame() would move the cursor to the wrong position.
         if !*super::state::STARTED.lock().unwrap() {
             return;

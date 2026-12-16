@@ -11,9 +11,11 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 const BEGIN: &[u8] = b"\x1b[?2026h";
 const END: &[u8] = b"\x1b[?2026l";
-// A viewport reset homes the cursor, then blanks every row. It must not use
-// `ESC[2J`, which tmux moves into scrollback.
-const RESET: &[u8] = b"\x1b[H\x1b[2K\x1b[1B";
+// Erasing a frame moves up one row and clears it, once per row of the frame.
+const ERASE_ROW: &[u8] = b"\x1b[1A\x1b[2K";
+// Homing the cursor would mean drawing over rows that are not part of the
+// frame, such as scrollback a growing pane pulled back into view.
+const HOME: &[u8] = b"\x1b[H";
 
 #[test]
 fn resize_child_scenario() {
@@ -78,7 +80,7 @@ fn tmux_resize_keeps_one_copy_of_each_progress_row() {
     let test_binary = std::env::current_exe().expect("current_exe");
     let child_command = format!(
         "env CLX_TMUX_RESIZE_SCENARIO=1 {} --exact tmux_resize_child_scenario --nocapture",
-        test_binary.display()
+        shell_quote(&test_binary)
     );
     let cleanup = TmuxCleanup {
         binary: tmux.clone(),
@@ -121,7 +123,172 @@ fn tmux_resize_keeps_one_copy_of_each_progress_row() {
 }
 
 #[test]
-fn resize_resets_a_frame_that_outgrows_the_viewport() {
+fn tmux_growing_a_pane_keeps_scrollback() {
+    let Some(tmux) = std::env::var_os("CLX_TMUX_BIN") else {
+        return;
+    };
+
+    let socket = format!("clx-grow-test-{}", std::process::id());
+    let session = "clx-grow";
+    let test_binary = std::env::current_exe().expect("current_exe");
+    let child_command = format!(
+        "seq -f HIST-%g 1 200; env CLX_TMUX_RESIZE_SCENARIO=1 {} --exact tmux_resize_child_scenario --nocapture",
+        shell_quote(&test_binary)
+    );
+    let cleanup = TmuxCleanup {
+        binary: tmux.clone(),
+        socket: socket.clone(),
+    };
+
+    let status = Command::new(&tmux)
+        .args([
+            "-L",
+            &socket,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            session,
+            &child_command,
+        ])
+        .status()
+        .expect("start tmux");
+    assert!(status.success(), "tmux new-session failed");
+    assert_unique_tmux_rows(&tmux, &socket, session, Duration::from_secs(10));
+
+    for rows in [50, 24, 50, 24, 50] {
+        let status = Command::new(&tmux)
+            .args(["-L", &socket, "resize-window", "-t", session])
+            .args(["-y", &rows.to_string()])
+            .status()
+            .expect("resize tmux");
+        assert!(status.success(), "tmux resize-window failed");
+        thread::sleep(Duration::from_millis(300));
+        assert_unique_tmux_rows(&tmux, &socket, session, Duration::from_secs(10));
+    }
+
+    let output = Command::new(&tmux)
+        .args([
+            "-L",
+            &socket,
+            "capture-pane",
+            "-p",
+            "-S",
+            "-",
+            "-t",
+            session,
+        ])
+        .output()
+        .expect("capture tmux history");
+    let history = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<usize> = (1..=200)
+        .filter(|i| !history.lines().any(|line| line == format!("HIST-{i}")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "lost history lines {missing:?}:\n{history}"
+    );
+
+    drop(cleanup);
+}
+
+#[test]
+fn tmux_wrapped_child_scenario() {
+    if std::env::var_os("CLX_TMUX_WRAPPED_SCENARIO").is_none() {
+        return;
+    }
+
+    use clx::progress::{ProgressJobBuilder, set_interval};
+
+    set_interval(Duration::from_millis(25));
+    let _long = ProgressJobBuilder::new()
+        .body(format!("WRAP_HEAD {} WRAP_TAIL", "x".repeat(90)))
+        .start();
+    let _short = ProgressJobBuilder::new().body("WRAP_AFTER").start();
+    thread::sleep(Duration::from_secs(30));
+
+    std::process::exit(0);
+}
+
+#[test]
+fn tmux_rewrapping_a_frame_keeps_scrollback() {
+    let Some(tmux) = std::env::var_os("CLX_TMUX_BIN") else {
+        return;
+    };
+
+    let socket = format!("clx-wrap-test-{}", std::process::id());
+    let session = "clx-wrap";
+    let test_binary = std::env::current_exe().expect("current_exe");
+    let child_command = format!(
+        "seq -f HIST-%g 1 200; env CLX_TMUX_WRAPPED_SCENARIO=1 {} --exact tmux_wrapped_child_scenario --nocapture",
+        shell_quote(&test_binary)
+    );
+    let cleanup = TmuxCleanup {
+        binary: tmux.clone(),
+        socket: socket.clone(),
+    };
+
+    let status = Command::new(&tmux)
+        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d"])
+        .args(["-x", "120", "-y", "24", "-s", session, &child_command])
+        .status()
+        .expect("start tmux");
+    assert!(status.success(), "tmux new-session failed");
+    assert_history_and_frame(&tmux, &socket, session);
+
+    // The long line takes one row at 120 columns, three at 50 and two at 70.
+    for columns in [50, 120, 70, 50, 120] {
+        resize_tmux(&tmux, &socket, session, columns);
+        // Wait out the settle time so every width gets its own redraw.
+        thread::sleep(Duration::from_millis(500));
+        assert_history_and_frame(&tmux, &socket, session);
+    }
+
+    drop(cleanup);
+}
+
+/// Waits until history holds every `HIST-` line followed by exactly one copy of
+/// the wrapped frame. An erase that is too tall loses history lines; one that is
+/// too short leaves part of the old frame behind.
+fn assert_history_and_frame(tmux: &std::ffi::OsStr, socket: &str, session: &str) {
+    let mut expected: Vec<String> = (1..=200).map(|i| format!("HIST-{i}")).collect();
+    expected.push(format!("WRAP_HEAD {} WRAP_TAIL", "x".repeat(90)));
+    expected.push("WRAP_AFTER".to_string());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // `-J` joins the rows of a wrapped line back together.
+        let output = Command::new(tmux)
+            .args(["-L", socket, "capture-pane", "-p", "-J", "-S", "-"])
+            .args(["-t", session])
+            .output()
+            .expect("capture tmux history");
+        assert!(output.status.success(), "tmux capture-pane failed");
+        let history = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = history
+            .lines()
+            .map(str::trim_end)
+            // The test harness announces the child scenario before it starts.
+            .filter(|line| !line.is_empty() && *line != "running 1 test")
+            .collect();
+        if lines == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "history or frame is wrong:\n{history}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn resize_erases_a_frame_that_outgrows_the_viewport() {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -172,12 +339,18 @@ fn resize_resets_a_frame_that_outgrows_the_viewport() {
             "did not redraw at {cols} columns: {}",
             String::from_utf8_lossy(&resized).escape_debug()
         );
-        let frame = synchronized_frame(&resized, 1).unwrap_or(&resized);
+        let erase = first_frame(&resized).unwrap_or(&resized);
         assert!(
-            contains(frame, RESET),
-            "settled resize redraw did not reset the visible viewport: {}",
-            String::from_utf8_lossy(frame).escape_debug()
+            contains(erase, ERASE_ROW) && !String::from_utf8_lossy(erase).contains('x'),
+            "resize did not erase the old frame: {}",
+            String::from_utf8_lossy(erase).escape_debug()
         );
+        assert!(
+            !contains(&resized, HOME),
+            "resize redraw touched rows above the frame: {}",
+            String::from_utf8_lossy(&resized).escape_debug()
+        );
+        let frame = synchronized_frame(&resized, 1).unwrap_or(&resized);
         assert!(
             String::from_utf8_lossy(frame).contains('x'),
             "settled resize redraw did not contain the new frame: {}",
@@ -199,13 +372,13 @@ fn resize_resets_a_frame_that_outgrows_the_viewport() {
     let mut full = Vec::new();
     assert!(
         wait_for_frames(&rx, &mut full, 1, Duration::from_secs(3)),
-        "did not reset a viewport filled by the frame: {}",
+        "did not erase a frame that fills the viewport: {}",
         String::from_utf8_lossy(&full).escape_debug()
     );
     let reset = first_frame(&full).unwrap_or(&full);
     assert!(
-        contains(reset, RESET),
-        "cramped resize did not clear the visible viewport: {}",
+        contains(reset, ERASE_ROW) && !contains(reset, HOME),
+        "cramped resize did not erase the frame: {}",
         String::from_utf8_lossy(reset).escape_debug()
     );
 
@@ -221,12 +394,12 @@ fn resize_resets_a_frame_that_outgrows_the_viewport() {
     let mut cramped = Vec::new();
     assert!(
         wait_for_frames(&rx, &mut cramped, 1, Duration::from_secs(3)),
-        "did not clear again while the cramped terminal kept resizing: {}",
+        "did not handle the cramped terminal resizing again: {}",
         String::from_utf8_lossy(&cramped).escape_debug()
     );
     let cramped_reset = first_frame(&cramped).unwrap_or(&cramped);
     assert!(
-        contains(cramped_reset, RESET) && !String::from_utf8_lossy(cramped_reset).contains('x'),
+        !contains(cramped_reset, HOME) && !String::from_utf8_lossy(cramped_reset).contains('x'),
         "cramped resize did not remain blank: {}",
         String::from_utf8_lossy(cramped_reset).escape_debug()
     );
@@ -304,7 +477,7 @@ fn stop_restores_cursor_after_cramped_viewport_suppression() {
     let mut stopped = Vec::new();
     assert!(
         wait_for_frames(&rx, &mut stopped, 1, Duration::from_secs(3)),
-        "cramped viewport did not emit a reset"
+        "cramped viewport did not erase the frame"
     );
     child.wait().expect("wait child");
     while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
@@ -314,8 +487,8 @@ fn stop_restores_cursor_after_cramped_viewport_suppression() {
     reader_thread.join().expect("join reader");
 
     let reset = stopped
-        .windows(RESET.len())
-        .position(|window| window == RESET)
+        .windows(ERASE_ROW.len())
+        .position(|window| window == ERASE_ROW)
         .expect("cramped viewport did not clear");
     assert!(
         stopped[reset..]
@@ -324,6 +497,11 @@ fn stop_restores_cursor_after_cramped_viewport_suppression() {
         "stop did not restore cursor visibility after viewport suppression: {}",
         String::from_utf8_lossy(&stopped).escape_debug()
     );
+}
+
+/// Quotes a path for the shell tmux runs its command through.
+fn shell_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 struct TmuxCleanup {
