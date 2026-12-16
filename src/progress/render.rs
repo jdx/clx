@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use tera::{Context, Tera};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{Result, style};
 
@@ -278,17 +278,15 @@ fn line_height(line: &str, width: usize) -> usize {
     }
     let mut rows = 1;
     let mut column = 0;
-    let mut joined = false;
-    for c in console::strip_ansi_codes(line).chars() {
-        // A character after a zero-width joiner is drawn as part of the one
-        // before it.
-        let char_width = if joined { 0 } else { c.width().unwrap_or(0) };
-        joined = c == '\u{200d}';
-        if column > 0 && column + char_width > width {
+    for glyph in console::strip_ansi_codes(line).graphemes(true) {
+        // Measured as a whole, so an emoji built from several characters counts
+        // once, while a joiner between characters that stay separate does not.
+        let glyph_width = console::measure_text_width(glyph);
+        if column > 0 && column + glyph_width > width {
             rows += 1;
             column = 0;
         }
-        column += char_width;
+        column += glyph_width;
     }
     rows
 }
@@ -639,6 +637,8 @@ mod tests {
         assert_eq!(rendered_height(&"界".repeat(21), 21), 3);
         assert_eq!(rendered_height(&"界".repeat(20), 21), 2);
         assert_eq!(rendered_height("a👩\u{200d}💻", 3), 1);
+        // The joiner does not combine letters, so all 82 columns count.
+        assert_eq!(rendered_height(&"a\u{200d}b".repeat(41), 80), 2);
     }
 
     #[test]
