@@ -70,12 +70,12 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5
         with:
-          install_args: hk pkl jactionlint
+          install_args: hk pkl arbitre
       # Online checks (known-vulnerable actions, impostor commits, stale refs) run
-      # in CI only; locally: JACTIONLINT_ONLINE=1 hk check --all
+      # in CI only; locally: ARBITRE_ONLINE=1 hk check --all
       - run: mise x hk -- hk check --all
         env:
-          JACTIONLINT_ONLINE: 1
+          ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
 
   # Aggregator that required-status-checks can target. If any upstream job
