@@ -1,4 +1,5 @@
 [workspace]
+pr_labels = ["release"]
 changelog_update = true
 git_release_enable = true
 publish = true
