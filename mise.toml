@@ -9,6 +9,12 @@ run = [
 [tools]
 # hk.pkl loads its schema from the hk binary (hk:/Config.pkl); the tool floats and is resolved by mise.lock.
 hk = { version = "latest", minimum_release_age = "0s" }
+# Updates .github/workflows/actions.lock along with the actions.
+gh-actions-lock = "latest"
 arbitre = { version = "latest", minimum_release_age = "0s" }
 pkl = { version = "latest", minimum_release_age = "0s" }
 "cargo:cargo-msrv" = "latest"
+
+# Update pull requests, opened by .github/workflows/dependency-updates.yml.
+[upgrade_prs]
+automerge = true
