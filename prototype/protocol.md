@@ -48,6 +48,8 @@ and drains pending data without waiting for every inherited writer to close.
 - Progress sets the absolute count and a positive total. Advance adds
   `by` (default 1) to an existing count. Counts are unsigned 64-bit
   integers and cannot exceed the total.
+- `{"event":"reset","id":"unit"}` clears the previous count and detail
+  when a new operation begins. Send absolute progress to start counting again.
 - Message replaces the current detail. Finish takes `success` or
   `failure`. Finish children before their parents. A finish record
   closes its own ID. The command's exit status is authoritative, including
@@ -89,9 +91,10 @@ directly to its destination. The host never consumes stdin. Independent
 stdout and stderr writes have no guaranteed ordering.
 
 The host forwards interrupts, hangups and termination, returning 128 plus
-the signal number for cancellation. With terminal stdin the command shares
-the foreground process group. Otherwise the host targets the child's own
-process group. A missing executable returns 127 and permission denied 126.
+the signal number for cancellation. The host forwards signals to the command's process
+group, including workers in that group. When the host owns a controlling
+terminal it transfers foreground access before exec and takes it back at
+exit. Workers that detach into a separate process group are outside its scope. A missing executable returns 127 and permission denied 126.
 
 The outermost host can opt into `--events FILE`. It creates a new private
 file and writes normalized accepted records. This file contains neither

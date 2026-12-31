@@ -38,6 +38,9 @@ pub enum Record {
         #[serde(default)]
         unit: Option<String>,
     },
+    Reset {
+        id: String,
+    },
     Advance {
         id: String,
         #[serde(default = "one")]
@@ -259,6 +262,12 @@ impl Activity {
                 total,
                 at: Instant::now(),
             });
+        }
+        if total.is_none()
+            && let Phase::Started { count } = &mut *phase
+            && count.take().is_some()
+        {
+            let _ = send(&Record::Reset { id: id.clone() });
         }
         if let Some(message) = message {
             let _ = send(&Record::Message {

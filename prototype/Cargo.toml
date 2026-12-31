@@ -24,3 +24,6 @@ vt100 = "0.18"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 signal-hook = "0.3"
+
+[target.'cfg(unix)'.dev-dependencies]
+portable-pty = "0.9"

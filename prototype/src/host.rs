@@ -140,8 +140,13 @@ impl Display {
     }
     fn draw(&mut self, session: &Session, format: Format, t: u32, finished: bool) {
         let run = &session.run;
-        if run.sequence <= 1 || self.partial {
+        if run.sequence <= 1 || (self.partial && !finished) {
             return;
+        }
+        if self.partial {
+            // Never paint over an unterminated diagnostic or prompt.
+            let _ = writeln!(io::stderr());
+            self.partial = false;
         }
         if format == Format::Terminal {
             let (height, width) = console::Term::stderr().size();
@@ -178,6 +183,50 @@ impl Display {
     }
 }
 
+// Only change the foreground group if this supervisor already owns the
+// controlling terminal. A PTY supplied as stdin need not be controlling.
+struct Foreground(Option<libc::pid_t>);
+
+impl Foreground {
+    fn current() -> Self {
+        // SAFETY: both calls take only integer arguments.
+        let owner = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
+        Self((owner > 0 && owner == unsafe { libc::getpgrp() }).then_some(owner))
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = set_foreground(group);
+        }
+    }
+}
+
+// Called from pre_exec as well as Drop. Only async-signal-safe functions.
+// Both transfers are initiated from the background, so block SIGTTOU
+// temporarily and restore the caller's signal mask before returning.
+fn set_foreground(group: libc::pid_t) -> io::Result<()> {
+    // SAFETY: sigemptyset initializes set; sigprocmask initializes old on
+    // success. All pointers remain valid for the duration of each call.
+    unsafe {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(set.as_mut_ptr()) < 0
+            || libc::sigaddset(set.as_mut_ptr(), libc::SIGTTOU) < 0
+            || libc::sigprocmask(libc::SIG_BLOCK, set.as_ptr(), old.as_mut_ptr()) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let failed = libc::tcsetpgrp(libc::STDIN_FILENO, group) < 0;
+        let error = failed.then(io::Error::last_os_error);
+        if libc::sigprocmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        error.map_or(Ok(()), Err)
+    }
+}
+
 fn execute(
     mut command: Command,
     label: String,
@@ -191,12 +240,18 @@ fn execute(
         .env("CLX_PROTOCOL_VERSION", protocol::VERSION)
         .env("CLX_PROGRESS_FD", fd.to_string())
         .env("CLX_PARENT_ID", protocol::ROOT);
+    let foreground = Foreground::current();
+    let transfer = foreground.0.is_some();
+    command.process_group(0);
     // Set inheritance only in the child. Never leak the pipe to other spawns.
     // SAFETY: fcntl is async-signal-safe; write stays alive through spawn.
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if transfer {
+                set_foreground(libc::getpid())?;
             }
             Ok(())
         });
@@ -207,11 +262,6 @@ fn execute(
         if io::stdout().is_terminal() {
             command.stdout(Stdio::piped());
         }
-    }
-    // Interactive children must remain in the foreground group to read stdin.
-    let group = !io::stdin().is_terminal();
-    if group {
-        command.process_group(0);
     }
     let mut signals =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])?;
@@ -236,10 +286,7 @@ fn execute(
             let force = cancellation.is_some();
             // SAFETY: target is the unreaped direct child or its own group.
             unsafe {
-                libc::kill(
-                    if group { -target } else { target },
-                    if force { libc::SIGKILL } else { sig },
-                );
+                libc::kill(-target, if force { libc::SIGKILL } else { sig });
             }
             if !force {
                 cancellation = Some((sig, elapsed + Duration::from_secs(2)));
@@ -272,6 +319,7 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    drop(foreground);
     let exit = cancellation.map_or_else(|| code(status), |(sig, _)| 128 + sig as u8);
     let t = start.elapsed().as_secs() as u32;
     if session.run.sequence > 1 {

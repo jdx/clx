@@ -29,6 +29,10 @@ fn producer() {
     child.set_status(ProgressStatus::Running);
     child.message("private message");
     child.prop("path", "private path");
+    child.start_operations(2);
+    child.progress_total(10);
+    child.progress_current(5);
+    child.next_operation();
     child.activity_message("checking sources");
     child.println("diagnostic");
     parent.increment(1);
@@ -82,7 +86,13 @@ fn only_explicit_activity_data_leaves_the_child() {
                 counts.push(*done);
             }
         });
-        assert_eq!(counts, [0, 1, 2]);
+        assert_eq!(counts, [0, 0, 5, 1, 2]);
+        assert!(events.contains(r#""event":"reset""#));
+        let before_finish = events.split(r#"{"event":"finish""#).next().unwrap();
+        let mut mid = Session::new("Midway".into());
+        mid.feed(0, before_finish.as_bytes(), |_| {});
+        assert!(mid.run.activities[&3].count.is_none());
+        assert_eq!(mid.run.activities[&3].detail, "checking sources");
         assert_eq!(session.rejected, 0);
         assert_eq!(session.run.activities.len(), 3);
         let child = session.run.focus();

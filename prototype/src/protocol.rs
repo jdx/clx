@@ -103,7 +103,11 @@ impl Session {
         }
         let key = match record {
             Start { .. } => unreachable!(),
-            Progress { id, .. } | Advance { id, .. } | Message { id, .. } | Finish { id, .. } => id,
+            Reset { id }
+            | Progress { id, .. }
+            | Advance { id, .. }
+            | Message { id, .. }
+            | Finish { id, .. } => id,
         };
         let id = self.active(key)?;
         if id == 1 {
@@ -125,6 +129,10 @@ impl Session {
                         .or_else(|| count.map(|c| c.unit))
                         .unwrap_or_default(),
                 });
+            }
+            Reset { .. } => {
+                count = None;
+                detail.clear();
             }
             Advance { by, .. } => {
                 let c = count.as_mut()?;
