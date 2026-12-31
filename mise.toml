@@ -1,4 +1,4 @@
-min_version = "2026.12.22"
+min_version = "2026.12.23"
 
 [tasks.ci]
 run = [
@@ -20,3 +20,6 @@ pkl = { version = "latest", minimum_release_age = "0s" }
 # Update pull requests, opened by .github/workflows/dependency-updates.yml.
 [upgrade_prs]
 extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+# Other days bring only security fixes, and the groups that the shared rules
+# run daily.
+schedule = "friday"
