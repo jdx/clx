@@ -290,9 +290,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mise-agent-env"
-version = "2026.10.0"
+version = "2026.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01998b5151a57def1ac404fc348cf34d642741cd7742cd563c9e6feb645bbf80"
+checksum = "1d2b4046473812197907d3510c72cd3a6aa9e8556e92f873b8f6c616ef0ab713"
 
 [[package]]
 name = "nix"

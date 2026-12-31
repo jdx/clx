@@ -7,7 +7,7 @@ run shell, Python, JavaScript and Rust workers under the same CLI.
 
 ## Try the CLI
 
-From this checkout, run the following commands.
+Use Rust 1.97 or newer. From this checkout, run the following commands.
 
 ```sh
 cargo install --path . --locked

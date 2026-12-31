@@ -6,7 +6,7 @@ command you supply. The demos only replay synthetic events.
 
 Install from this checkout with `cargo install --path . --locked`.
 The Rust library and
-binary ship in the same crate and require Rust 1.88 or newer. The live
+binary ship in the same crate and require Rust 1.97 or newer. The live
 pipe works on Unix. The demos also run on Windows.
 
 ## Run a mixed-language project
