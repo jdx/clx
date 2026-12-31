@@ -1,0 +1,157 @@
+use clx_prototype::{Event, Run, State, demo, render};
+use std::process::{Command, Output};
+
+fn at(scenario: &str, time: u32) -> Run {
+    let mut run = Run::default();
+    for (t, event) in demo::scenario(scenario).unwrap().0 {
+        if t > time {
+            break;
+        }
+        run.apply(t, event);
+    }
+    run
+}
+
+fn demo(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_clx"))
+        .arg("demo")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn dependency_wait_does_not_request_approval() {
+    let run = at("fleet", 72);
+    let data = render::snapshot(&run, 72);
+    assert_eq!(data["unchanged_s"], 27);
+    assert_eq!(data["requires_human"], false);
+    assert_eq!(data["focus_id"], 2);
+    assert_eq!(data["activities"][0]["on"], 4);
+    assert!(render::plain(&run, 72).contains("182/312 MB"));
+    assert_eq!(
+        render::rex(&run),
+        "\x1b]7501;state=working:app=clx:progress=25\x1b\\"
+    );
+    assert_eq!(at("fleet", 85).focus().state, State::Running);
+}
+
+#[test]
+fn approval_is_a_distinct_state_in_every_view() {
+    let run = at("build", 21);
+    assert!(render::plain(&run, 21).contains("blocked"));
+    assert_eq!(render::snapshot(&run, 21)["requires_human"], true);
+    assert!(render::rex(&run).contains("blocked:kind=permission"));
+    assert!(
+        render::frame(&run, 21, 80, 24, false)
+            .join(" ")
+            .contains("approval required")
+    );
+    assert!(render::rex(&at("build", 27)).contains("working"));
+}
+
+#[test]
+fn redraw_leaves_prior_output_intact_and_clears_finished_children() {
+    for width in [40, 80, 120] {
+        for name in ["fleet", "install", "build", "check"] {
+            let mut terminal = vt100::Parser::new(
+                std::num::NonZeroU16::new(24).unwrap(),
+                std::num::NonZeroU16::new(width).unwrap(),
+                0,
+            );
+            terminal.process(b"previous diagnostic\r\n");
+            let trace = demo::scenario(name).unwrap();
+            let end = trace.0.last().unwrap().0;
+            let mut prev = 0;
+            let mut run = Run::default();
+            let mut events = trace.0.into_iter().peekable();
+            for t in 0..=end {
+                while events.peek().is_some_and(|e| e.0 == t) {
+                    run.apply(t, events.next().unwrap().1);
+                }
+                let lines = render::frame(&run, t, width.into(), 24, true);
+                assert!(lines.len() <= 7);
+                assert!(
+                    lines
+                        .iter()
+                        .all(|s| console::measure_text_width(s) < width as usize)
+                );
+                terminal.process(render::repaint(prev, &lines).as_bytes());
+                prev = lines.len();
+            }
+            let screen = terminal.screen().contents();
+            assert!(screen.starts_with("previous diagnostic"), "{screen}");
+            assert!(
+                !screen.contains("fetching") && !screen.contains("downloading"),
+                "{screen}"
+            );
+            if name == "check" {
+                assert!(
+                    screen.contains("src/lib.rs:42") && screen.contains("E0308"),
+                    "{screen}"
+                );
+            } else {
+                assert!(screen.contains('✓'), "{screen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn active_downloads_collapse_into_an_overflow_count() {
+    let lines = render::frame(&at("install", 6), 6, 80, 24, false);
+    assert_eq!(lines.len(), 7);
+    assert!(lines.last().unwrap().contains("3 more"));
+}
+
+#[test]
+fn terminal_controls_in_labels_cannot_reach_external_status() {
+    let mut run = Run::default();
+    run.apply(
+        0,
+        Event::Start {
+            id: 1,
+            parent: None,
+            label: "demo\n\x1b]7501;state=error\x07\u{202e}".into(),
+        },
+    );
+    let line = render::plain(&run, 0);
+    assert!(!line.contains(char::is_control));
+    assert!(!render::rex(&run).contains("error"));
+}
+
+#[test]
+fn machine_output_is_opt_in_and_failure_preserves_the_diagnostic() {
+    for mode in ["agent", "ci"] {
+        let output = demo(&["check", "--format", mode]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(log.matches("E0308").count(), 1);
+        assert!(!log.contains(['\r', '\x1b']));
+    }
+    let output = demo(&["fleet", "--format", "jsonl", "--at", "72"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        render::snapshot(&at("fleet", 72), 72)
+    );
+}
+
+#[test]
+fn agent_output_stays_short_and_reports_recovery() {
+    let output = demo(&["fleet", "--format", "agent"]);
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.lines().count() <= 9);
+    assert!(
+        log.contains("waiting") && log.contains("1:25  running") && log.contains("4 hosts healthy"),
+        "{log}"
+    );
+}
+
+#[test]
+fn no_rex_sequences_in_captured_output() {
+    let output = demo(&["fleet", "--format", "terminal", "--rex"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!output.stderr.contains(&27));
+}

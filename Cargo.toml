@@ -12,6 +12,8 @@ rust-version = "1.88"
 
 [features]
 default = []
+# Unstable Unix producer for the standalone execution prototype.
+experimental-pipe = []
 log = ["dep:log"]
 
 [dependencies]

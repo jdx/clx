@@ -66,6 +66,8 @@ pub enum ProgressJobDoneBehavior {
 /// Builder for creating progress jobs.
 #[must_use]
 pub struct ProgressJobBuilder {
+    #[cfg(all(unix, feature = "experimental-pipe"))]
+    activity: Option<super::pipe::Activity>,
     body: String,
     body_text: Option<String>,
     status: ProgressStatus,
@@ -98,6 +100,8 @@ impl ProgressJobBuilder {
     /// Creates a new progress job builder with default settings.
     pub fn new() -> Self {
         Self {
+            #[cfg(all(unix, feature = "experimental-pipe"))]
+            activity: None,
             body: DEFAULT_BODY.clone(),
             body_text: None,
             status: Default::default(),
@@ -150,11 +154,29 @@ impl ProgressJobBuilder {
         self
     }
 
+    /// Give this job a public label for a connected CLX/1 host.
+    /// This is independent of the local template and its properties.
+    #[cfg(all(unix, feature = "experimental-pipe"))]
+    pub fn activity(mut self, label: impl Into<String>) -> Self {
+        self.activity = Some(super::pipe::Activity::new(label.into(), None));
+        self
+    }
+
+    /// Set a public label and unit for a connected host. Use "bytes" for
+    /// transfers so the host can scale the counters for display.
+    #[cfg(all(unix, feature = "experimental-pipe"))]
+    pub fn activity_with_unit(mut self, label: impl Into<String>, unit: impl Into<String>) -> Self {
+        self.activity = Some(super::pipe::Activity::new(label.into(), Some(unit.into())));
+        self
+    }
+
     /// Builds the progress job without starting it.
     #[must_use = "the returned ProgressJob should be used or stored"]
     pub fn build(self) -> ProgressJob {
         static ID: AtomicUsize = AtomicUsize::new(0);
         ProgressJob {
+            #[cfg(all(unix, feature = "experimental-pipe"))]
+            activity: self.activity,
             id: ID.fetch_add(1, Ordering::Relaxed),
             body: Mutex::new(self.body),
             body_text: self.body_text,
@@ -188,6 +210,8 @@ impl ProgressJobBuilder {
 
 /// A progress job handle for updating and controlling an active progress indicator.
 pub struct ProgressJob {
+    #[cfg(all(unix, feature = "experimental-pipe"))]
+    pub(super) activity: Option<super::pipe::Activity>,
     pub(crate) id: usize,
     pub(crate) body: Mutex<String>,
     pub(crate) body_text: Option<String>,
@@ -320,6 +344,14 @@ impl ProgressJob {
 
     /// Removes this job from the display.
     pub fn remove(&self) {
+        #[cfg(all(unix, feature = "experimental-pipe"))]
+        if super::pipe::attached()
+            && !is_disabled()
+            && output() != ProgressOutput::Quiet
+            && let Some(activity) = &self.activity
+        {
+            activity.report(self, None, true);
+        }
         if let Some(parent) = self.parent.upgrade() {
             parent
                 .children
@@ -588,9 +620,29 @@ impl ProgressJob {
         self.prop("message", msg);
     }
 
+    /// Send a public detail to a connected parent. Local messages and
+    /// arbitrary template properties are never forwarded automatically.
+    #[cfg(all(unix, feature = "experimental-pipe"))]
+    pub fn activity_message(&self, message: &str) {
+        if super::pipe::attached()
+            && !is_disabled()
+            && output() != ProgressOutput::Quiet
+            && let Some(activity) = &self.activity
+        {
+            activity.report(self, Some(message), false);
+        }
+    }
+
     /// Triggers a display update for this job.
     pub fn update(&self) {
         if is_disabled() || STOPPING.load(Ordering::Relaxed) || output() == ProgressOutput::Quiet {
+            return;
+        }
+        #[cfg(all(unix, feature = "experimental-pipe"))]
+        if super::pipe::attached() {
+            if let Some(activity) = &self.activity {
+                activity.report(self, None, false);
+            }
             return;
         }
         if output() == ProgressOutput::Text {

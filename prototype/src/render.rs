@@ -1,0 +1,307 @@
+use crate::{Activity, Blocker, Run, State};
+use console::{measure_text_width as width, truncate_str};
+use serde_json::{Value, json};
+
+fn time(t: u32) -> String {
+    format!("{}:{:02}", t / 60, t % 60)
+}
+
+fn summary(a: &Activity) -> String {
+    match &a.count {
+        None => a.detail.clone(),
+        Some(c) if c.unit == "bytes" => {
+            if c.done == c.total && !a.detail.is_empty() {
+                return a.detail.clone();
+            }
+            let (scale, unit) = match c.total {
+                1_073_741_824.. => (1_073_741_824., "GiB"),
+                1_048_576.. => (1_048_576., "MiB"),
+                1024.. => (1024., "KiB"),
+                _ => (1., "B"),
+            };
+            format!(
+                "{:.1}/{:.1} {unit}  {}",
+                c.done as f64 / scale,
+                c.total as f64 / scale,
+                a.detail
+            )
+            .trim_end()
+            .to_owned()
+        }
+        Some(c) if a.detail.is_empty() => format!("{}/{} {}", c.done, c.total, c.unit)
+            .trim_end()
+            .to_owned(),
+        Some(c) if c.unit == "MB" => format!("{:>3}/{:<3} MB  {}", c.done, c.total, a.detail),
+        Some(c) => format!("{}/{} {}  {}", c.done, c.total, c.unit, a.detail),
+    }
+}
+
+fn status(run: &Run, t: u32) -> String {
+    let a = run.focus();
+    let mut line = format!("{}  {}", a.label, summary(a)).trim_end().to_owned();
+    if let State::Waiting { on } = a.state {
+        let dependency = &run.activities[&on];
+        line.push_str(&format!(
+            " · {} {} · unchanged {}s",
+            dependency.label,
+            summary(dependency),
+            t - dependency.changed_at
+        ));
+    }
+    if a.id == run.root().id
+        && a.state == State::Running
+        && let Some(child) = run
+            .activities
+            .values()
+            .filter(|item| item.state == State::Running && item.parent.is_some())
+            .max_by_key(|item| (item.changed_at, run.depth(item)))
+    {
+        line.push_str(format!(" · {} {}", child.label, summary(child)).trim_end());
+    }
+    if a.id != run.root().id {
+        let mut path = vec![line];
+        let mut parent = a.parent;
+        while let Some(id) = parent {
+            let ancestor = &run.activities[&id];
+            path.push(ancestor.label.clone());
+            parent = ancestor.parent;
+        }
+        path.reverse();
+        path.join(" · ")
+    } else {
+        line
+    }
+}
+
+pub fn plain(run: &Run, t: u32) -> String {
+    let tag = match run.focus().state {
+        State::Running => "running",
+        State::Waiting { .. } => "waiting",
+        State::Blocked { .. } => "blocked",
+        State::Done => "done",
+        State::Failed => "failed",
+    };
+    format!("{}  {tag:<7}  {}", time(t), status(run, t))
+}
+
+pub fn snapshot(run: &Run, t: u32) -> Value {
+    let focus = run.focus();
+    let mut data = json!({"schema":"clx.demo.v1","simulated":true,"seq":run.sequence,
+        "elapsed_s":t,"run":run.root(),"focus_id":focus.id,
+        "requires_human":matches!(focus.state,State::Blocked{..}),
+        "activities":run.activities.values().filter(|a|a.parent.is_some() && a.state!=State::Done).collect::<Vec<_>>()});
+    if let State::Waiting { on } = focus.state {
+        data["unchanged_s"] = json!(t - run.activities[&on].changed_at);
+    }
+    data
+}
+
+fn tint(s: &str, code: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.into()
+    }
+}
+
+fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -> String {
+    let (icon, code) = match a.state {
+        State::Done => ("✓", "32"),
+        State::Failed => ("×", "31"),
+        State::Blocked { .. } => ("!", "33"),
+        State::Waiting { .. } => ("…", "33"),
+        State::Running => (["◜", "◝", "◞", "◟"][tick % 4], "36"),
+    };
+    let root = a.parent.is_none();
+    let indent = "  ".repeat(run.depth(a).min(3));
+    let label = format!("{indent}{icon} {}", a.label);
+    let head = if root {
+        format!("{label}  {}", time(t))
+    } else {
+        label
+    };
+    let mut detail = summary(a);
+    if let State::Waiting { on } = a.state {
+        let dep = &run.activities[&on];
+        detail = format!("{} idle {}s · {detail}", dep.label, t - dep.changed_at);
+    }
+    let remaining = cols.saturating_sub(width(&head) + 2);
+    let mut line = tint(
+        &truncate_str(&head, cols, "…"),
+        if root && a.state == State::Running {
+            "1;36"
+        } else {
+            code
+        },
+        color,
+    );
+    if remaining == 0 || detail.is_empty() {
+        return line;
+    }
+    let mut content = truncate_str(&detail, remaining, "…").into_owned();
+    if matches!(a.state, State::Blocked { .. } | State::Waiting { .. }) {
+        content = tint(&content, "33", color);
+    }
+    if let Some(c) = &a.count
+        && a.state == State::Running
+        && c.total > 0
+        && !(c.unit == "bytes" && c.done == c.total && !a.detail.is_empty())
+        && remaining >= width(&detail) + 10
+    {
+        let n = (remaining - width(&detail) - 2).min(if root { 20 } else { 12 });
+        let filled = (c.done.min(c.total) as u128 * n as u128 / c.total as u128) as usize;
+        let bar = format!(
+            "{}{}",
+            tint(&"━".repeat(filled), "32", color),
+            tint(&"─".repeat(n - filled), "2", color)
+        );
+        content = format!("{bar}  {detail}");
+    }
+    line.push_str(&" ".repeat(remaining + 2 - width(&content)));
+    line.push_str(&content);
+    line
+}
+
+/// Reserve a column to avoid auto-wrap. Completed children leave the live area.
+pub fn frame(run: &Run, t: u32, columns: usize, rows: usize, color: bool) -> Vec<String> {
+    frame_at(run, t, t as usize, columns, rows, color)
+}
+
+pub fn frame_at(
+    run: &Run,
+    t: u32,
+    tick: usize,
+    columns: usize,
+    rows: usize,
+    color: bool,
+) -> Vec<String> {
+    let cols = columns.saturating_sub(1).max(1);
+    let root = run.root();
+    if matches!(root.state, State::Failed | State::Done) {
+        // Diagnostics survive completion, even at narrow widths.
+        let focus = run.focus();
+        let (mark, code) = if root.state == State::Done {
+            ("✓", "32")
+        } else {
+            ("×", "31")
+        };
+        let headline = format!("{mark} {}  {}", root.label, time(t));
+        let mut lines = vec![tint(&truncate_str(&headline, cols, "…"), code, color)];
+        let result = if focus.id == root.id {
+            summary(root)
+        } else {
+            format!("{} · {}", focus.label, summary(focus))
+        };
+        let mut line = String::new();
+        for word in result.split_whitespace() {
+            if !line.is_empty() && width(&line) + 1 + width(word) > cols {
+                lines.push(line);
+                line = String::new();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&truncate_str(word, cols, "…"));
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        return lines;
+    }
+    let mut out = vec![row(run, root, t, tick, cols, color)];
+    let cap = rows.saturating_sub(2).min(6);
+    let mut active: Vec<_> = run
+        .activities
+        .values()
+        .filter(|a| a.parent.is_some() && a.state != State::Done)
+        .collect();
+    // Keep a parent immediately above its nested work.
+    active.sort_by_key(|a| {
+        let mut key = vec![a.id];
+        let mut parent = a.parent;
+        while let Some(id) = parent {
+            key.push(id);
+            parent = run.activities[&id].parent;
+        }
+        key.reverse();
+        key
+    });
+    let show = if active.len() > cap {
+        cap.saturating_sub(1)
+    } else {
+        active.len()
+    };
+    if show > 0
+        && !active[..show].iter().any(|a| a.id == run.focus().id)
+        && run.focus().id != root.id
+    {
+        let index = active.iter().position(|a| a.id == run.focus().id).unwrap();
+        active.swap(show - 1, index);
+    }
+    for a in &active[..show] {
+        out.push(row(run, a, t, tick, cols, color));
+    }
+    if active.len() > show && cap > 0 {
+        out.push(
+            truncate_str(
+                &format!("  + {} more active", active.len() - show),
+                cols,
+                "…",
+            )
+            .into_owned(),
+        );
+    }
+    out
+}
+
+// Only fixed state names cross the terminal metadata boundary. No command text.
+pub fn rex(run: &Run) -> String {
+    let state = match run.focus().state {
+        State::Running | State::Waiting { .. } => "working",
+        State::Blocked {
+            kind: Blocker::Auth,
+        } => "blocked:kind=auth",
+        State::Blocked {
+            kind: Blocker::Question,
+        } => "blocked:kind=question",
+        State::Blocked {
+            kind: Blocker::Permission,
+        } => "blocked:kind=permission",
+        State::Done => "done",
+        State::Failed => "error",
+    };
+    let mut fields = format!("state={state}:app=clx");
+    if let Some(count) = &run.root().count
+        && count.total > 0
+        && state == "working"
+    {
+        fields.push_str(&format!(
+            ":progress={}",
+            100u128 * count.done.min(count.total) as u128 / count.total as u128
+        ));
+    }
+    format!("\x1b]7501;{fields}\x1b\\")
+}
+
+/// The cursor starts on the first available line, and ends on the last live row.
+/// Never clear unrelated lines above this frame.
+pub fn repaint(previous: usize, lines: &[String]) -> String {
+    let mut s = String::from("\x1b[?2026h\r");
+    if previous > 1 {
+        s.push_str(&format!("\x1b[{}A", previous - 1));
+    }
+    for i in 0..previous.max(lines.len()) {
+        if i > 0 {
+            s.push_str("\r\n");
+        }
+        s.push_str("\x1b[2K");
+        if let Some(line) = lines.get(i) {
+            s.push_str(line);
+        }
+    }
+    if previous > lines.len().max(1) {
+        s.push_str(&format!("\x1b[{}A", previous - lines.len().max(1)));
+    }
+    s.push_str("\x1b[?2026l");
+    s
+}

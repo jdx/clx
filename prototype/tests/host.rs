@@ -1,0 +1,244 @@
+#![cfg(unix)]
+
+use clx_prototype::{State, protocol::Session};
+use std::{
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn clx() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_clx"));
+    c.env_remove("CLX_PROTOCOL_VERSION")
+        .env_remove("CLX_PROGRESS_FD")
+        .env_remove("CLX_PARENT_ID")
+        .env("CLX", env!("CARGO_BIN_EXE_clx"));
+    c
+}
+
+#[test]
+fn pipe_is_separate_and_arguments_are_not_parsed_as_host_flags() {
+    let output = clx()
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            r#"
+        printf '%s' "$1"
+        printf '%s' '{"event":"finish","id":"root","outcome":"failure"}' >&2
+        exit 37"#,
+            "cmd",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(37));
+    assert_eq!(output.stdout, b"--help");
+    assert_eq!(
+        output.stderr,
+        br#"{"event":"finish","id":"root","outcome":"failure"}"#
+    );
+}
+
+#[test]
+fn unsupported_version_and_standalone_helpers_are_silent() {
+    for version in ["", "999"] {
+        let out = clx()
+            .env("CLX_PROTOCOL_VERSION", version)
+            .env("CLX_PROGRESS_FD", "1")
+            .args(["start", "--id", "task", "Test"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn nested_hosts_send_one_tree_and_keep_the_child_exit_code() {
+    let path = std::env::temp_dir().join(format!("clx-test-{}.jsonl", std::process::id()));
+    let out = clx()
+        .arg("run")
+        .arg("--events")
+        .arg(&path)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"
+        "$CLX" start --id check "Checks"
+        export CLX_PARENT_ID=check
+        "$CLX" run -- sh -c '
+            "$CLX" start --id js --total 4 "Lint"
+            "$CLX" advance js 2
+            "$CLX" progress js 3 4
+            "$CLX" message js "src/a.js:10 bad import"
+            "$CLX" finish js failure
+            exit 23'
+        rc=$?
+        "$CLX" finish check failure
+        exit "$rc"
+    "#,
+        ])
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(out.status.code(), Some(23));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("src/a.js:10 bad import"));
+    assert!(stderr.contains("Checks · sh · Lint"), "{stderr}");
+    let mut session = Session::new("test".into());
+    session.feed(0, &bytes, |_| {});
+    assert_eq!(session.rejected, 0);
+    assert_eq!(session.run.depth(session.run.focus()), 3);
+    assert_eq!(session.run.focus().label, "Lint");
+}
+
+#[test]
+fn invalid_input_is_bounded_and_recovery_preserves_siblings() {
+    let mut session = Session::new("test".into());
+    session.feed(0, &vec![b'x'; 100_000], |_| panic!());
+    let records = br#"
+{"event":"start","id":"root","label":"spoof"}
+{"event":"start","id":"a","label":"job","total":2}
+{"event":"advance","id":"a"}
+{"event":"advance","id":"a","by":18446744073709551615}
+{"event":"start","id":"a","parent":"a","label":"cycle"}
+{"event":"start","id":"b","parent":"missing","label":"orphan"}
+{"event":"finish","id":"root","outcome":"success"}
+{"event":"message","id":"a","message":"still running"}
+{"event":"start","id":"b","label":"sibling"}
+{"event":"finish","id":"b","outcome":"success"}
+{"event":"message","id":"b","message":"too late"}
+"#;
+    for chunk in records.chunks(7) {
+        session.feed(1, chunk, |_| {});
+    }
+    assert_eq!(session.rejected, 7);
+    assert_eq!(session.run.root().state, State::Running);
+    assert_eq!(session.run.activities[&2].count.as_ref().unwrap().done, 1);
+    assert_eq!(session.run.activities[&3].state, State::Done);
+}
+
+#[test]
+fn inherited_writer_does_not_keep_host_alive() {
+    let start = Instant::now();
+    let status = clx()
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "sleep 3 </dev/null >/dev/null 2>&1 & exit 0",
+        ])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn cancellation_reaches_the_running_command() {
+    let mut host = clx()
+        .args(["run", "--", "sh", "-c", "echo ready; exec sleep 10"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(host.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    // SAFETY: the pid is our own unreaped child.
+    assert_eq!(unsafe { libc::kill(host.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(host.wait().unwrap().code(), Some(130));
+}
+
+#[test]
+fn concurrent_helpers_keep_records_atomic() {
+    let output = clx()
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        for job in one two three four; do
+            (
+                "$CLX" start --id "$job" --total 8 "$job"
+                for i in 1 2 3 4 5 6 7 8; do "$CLX" advance "$job"; done
+                "$CLX" finish "$job"
+            ) &
+        done
+        wait
+        echo result
+    "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"result\n");
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        log.contains("4/4 activities completed") && !log.contains("invalid"),
+        "{log}"
+    );
+}
+
+#[test]
+fn command_not_found_matches_shell_status() {
+    let output = clx()
+        .args(["run", "--", "/nonexistent/clx-test-missing-command"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127));
+}
+
+#[test]
+fn progress_cannot_change_a_successful_exit() {
+    let out = clx()
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        "$CLX" start --id optional "optional check"
+        "$CLX" finish optional failure
+        exit 0
+    "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("0/1 activities completed"));
+}
+
+#[test]
+fn byte_counts_are_scaled_and_clear_when_a_download_finishes() {
+    let mut session = Session::new("bootstrap".into());
+    session.feed(
+        0,
+        br#"{"event":"start","id":"fd","label":"fd","total":2097152,"unit":"bytes"}
+{"event":"advance","id":"fd","by":1048576}
+"#,
+        |_| {},
+    );
+    let rows = clx_prototype::render::frame(&session.run, 0, 80, 12, false);
+    assert!(rows[1].contains("1.0/2.0 MiB"));
+    assert!(rows[1].contains("━"));
+    session.feed(
+        1,
+        br#"{"event":"advance","id":"fd","by":1048576}
+{"event":"message","id":"fd","message":"extract"}
+"#,
+        |_| {},
+    );
+    let rows = clx_prototype::render::frame(&session.run, 1, 80, 12, false);
+    assert!(rows[1].contains("extract"));
+    assert!(!rows[1].contains("MiB") && !rows[1].contains("━"));
+}

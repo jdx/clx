@@ -4,6 +4,10 @@ min_version = "2026.12.23"
 run = [
   "cargo clippy",
   "cargo fmt --check",
+  "cargo fmt --manifest-path prototype/Cargo.toml --check",
+  # Release automation bumps the parent path dependency outside this lockfile.
+  "cargo test --manifest-path prototype/Cargo.toml --all-targets",
+  "cargo test --features experimental-pipe --lib progress::pipe",
   "cargo test -- --test-threads=1",
   "cargo run --example progress",
 ]
