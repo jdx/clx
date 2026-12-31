@@ -474,9 +474,15 @@ impl Foreground {
             // A background reader or writer needs fg before it can resume.
             // A pipeline already in the foreground can pass access directly.
             if !(needs_terminal && owned_terminal().is_some()) {
-                // SAFETY: suspend only this supervisor until fg or bg.
-                unsafe {
-                    libc::raise(libc::SIGSTOP);
+                // Clearing a stalled display may have taken us past the
+                // cancellation deadline. Serialize the stop decision with
+                // cancellation, without holding this lock during I/O.
+                let state = monitor.state.lock().unwrap();
+                if state.cancel.is_none() {
+                    // SAFETY: suspend only this supervisor until fg or bg.
+                    unsafe {
+                        libc::raise(libc::SIGSTOP);
+                    }
                 }
             }
             if restore && let Some(fd) = owned_terminal() {
@@ -563,7 +569,9 @@ struct SignalState {
 
 struct SignalMonitor {
     state: Arc<Mutex<SignalState>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    // The join handle retains the signal registrations until display and
+    // terminal cleanup have finished, even after the worker has exited.
+    worker: Option<std::thread::JoinHandle<signal_hook::iterator::Signals>>,
 }
 
 impl SignalMonitor {
@@ -576,7 +584,7 @@ impl SignalMonitor {
                 loop {
                     let mut control = shared.lock().unwrap();
                     if control.finished || control.forced {
-                        break;
+                        return signals;
                     }
                     let mut stop = false;
                     let mut cancel = None;

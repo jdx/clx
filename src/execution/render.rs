@@ -191,6 +191,40 @@ fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -
     line
 }
 
+// Keep the job and reason readable first. Only count ancestors actually
+// represented on this line, and never include a completed job in the tally.
+fn compact_focus(path: &[&Activity], cols: usize, color: bool) -> (String, usize) {
+    let focus = path[0];
+    let (icon, reason, code) = match focus.state {
+        State::Blocked { kind } => ("!", format!("needs {kind:?}").to_lowercase(), "33"),
+        State::Waiting { .. } => ("…", "waiting".into(), "33"),
+        State::Failed => ("×", "failed".into(), "31"),
+        _ => unreachable!("only exceptional states receive focus"),
+    };
+    let budget = cols.saturating_sub(6 + width(&reason)).max(1);
+    let mut line = format!(
+        "  {icon} {}  {reason}",
+        truncate_str(&focus.label, budget, "…")
+    );
+    let mut represented = 1;
+    for parent in &path[1..] {
+        let available = cols.saturating_sub(width(&line) + 3);
+        if available < 2 {
+            break;
+        }
+        line.push_str(" ‹ ");
+        line.push_str(&truncate_str(&parent.label, available, "…"));
+        represented += usize::from(parent.state != State::Done);
+        if width(&parent.label) > available {
+            break;
+        }
+    }
+    (
+        tint(&truncate_str(&line, cols, "…"), code, color),
+        represented,
+    )
+}
+
 /// Reserve a column to avoid auto-wrap. Completed children leave the live area.
 pub fn frame(run: &Run, t: u32, columns: usize, rows: usize, color: bool) -> Vec<String> {
     frame_at(run, t, t as usize, columns, rows, color)
@@ -271,21 +305,15 @@ pub fn frame_at(
     if show > 0 && focus.id != root.id {
         // Select the entire focused path first, then fill spare rows in
         // tree order. Never indent a hidden branch under another parent.
-        let mut path: Vec<_> =
+        let path: Vec<_> =
             std::iter::successors(Some(focus), |a| a.parent.map(|id| &run.activities[&id]))
                 .take_while(|a| a.id != root.id)
                 .collect();
         if path.len() > show || path.iter().any(|a| a.state == State::Done) {
-            path.reverse();
-            let mut item = focus.clone();
-            item.parent = Some(root.id);
-            item.label = path
-                .iter()
-                .map(|a| a.label.as_str())
-                .collect::<Vec<_>>()
-                .join(" › ");
-            compact = Some(item);
-            active.retain(|a| a.id != focus.id);
+            compact = Some(compact_focus(&path, cols, color));
+            // The focus is now a standalone line. Only show independent
+            // top-level siblings so no child appears under the wrong job.
+            active.retain(|a| a.parent == Some(root.id) && !path.iter().any(|p| p.id == a.id));
             active.truncate(show - 1);
         } else {
             let mut spare = show - path.len();
@@ -303,12 +331,22 @@ pub fn frame_at(
     } else {
         active.truncate(show);
     }
-    for a in active.into_iter().chain(compact.as_ref()) {
+    let mut represented = active.len();
+    for a in active {
         out.push(row(run, a, t, tick, cols, color));
     }
-    if total > show && cap > show {
+    if let Some((line, count)) = compact {
+        out.push(line);
+        represented += count;
+    }
+    if total > represented && out.len() <= cap {
         out.push(
-            truncate_str(&format!("  + {} more active", total - show), cols, "…").into_owned(),
+            truncate_str(
+                &format!("  + {} more active", total - represented),
+                cols,
+                "…",
+            )
+            .into_owned(),
         );
     }
     out

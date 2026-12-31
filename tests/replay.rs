@@ -223,5 +223,66 @@ fn overflow_preserves_the_blocked_branch() {
         .unwrap();
     assert!(rows[i - 1].ends_with(" C"), "{rows:?}");
     let compact = render::frame(&run, 2, 80, 3, false);
-    assert!(compact[1].contains("C › approval"), "{compact:?}");
+    assert!(
+        compact[1].contains("approval  needs permission ‹ C"),
+        "{compact:?}"
+    );
+}
+
+#[test]
+fn compact_focus_prioritizes_the_blocker_and_counts_each_job_once() {
+    let mut run = Run::default();
+    for (id, parent, label) in [
+        (1, None, "run"),
+        (2, Some(1), "Build"),
+        (3, Some(2), "Compile dependencies for the release build"),
+        (4, Some(3), "Lint"),
+        (5, Some(4), "Child"),
+        (6, Some(1), "Other"),
+    ] {
+        run.apply(
+            0,
+            Event::Start {
+                id,
+                parent,
+                label: label.into(),
+            },
+        );
+    }
+    run.apply(
+        1,
+        Event::Update {
+            id: 4,
+            state: State::Blocked {
+                kind: clx::execution::Blocker::Permission,
+            },
+            count: None,
+            detail: String::new(),
+        },
+    );
+    let short = render::frame(&run, 2, 40, 3, false);
+    assert!(short[1].contains("Lint  needs permission"), "{short:?}");
+    assert!(console::measure_text_width(&short[1]) < 40);
+    let compact = render::frame(&run, 2, 100, 5, false);
+    assert!(compact[1].contains("Other"), "{compact:?}");
+    assert!(
+        compact[2].contains("Lint  needs permission ‹ Compile"),
+        "{compact:?}"
+    );
+    assert!(compact[3].contains("+ 1 more active"), "{compact:?}");
+    run.apply(
+        3,
+        Event::Update {
+            id: 3,
+            state: State::Done,
+            count: None,
+            detail: String::new(),
+        },
+    );
+    let done = render::frame(&run, 3, 100, 24, false).join("\n");
+    assert_eq!(done.matches("Build").count(), 1, "{done}");
+    assert!(
+        !done.contains("Child") && done.contains("+ 1 more active"),
+        "{done}"
+    );
 }
