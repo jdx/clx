@@ -210,12 +210,12 @@ fn job_id(job: &ProgressJob) -> String {
 }
 
 impl Activity {
-    pub(super) fn new(label: String, unit: Option<String>) -> Self {
-        Self {
+    pub(super) fn new(label: String, unit: Option<String>) -> Option<Self> {
+        (!label.trim().is_empty()).then_some(Self {
             label,
             unit,
             phase: Mutex::default(),
-        }
+        })
     }
 
     // A child can run before its parent changes from hidden or pending.

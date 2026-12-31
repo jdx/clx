@@ -19,6 +19,10 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -109,7 +113,12 @@ impl Host {
                     "only the outermost host can record events",
                 ));
             }
-            let id = format!("clx.{}", std::process::id());
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = format!(
+                "clx.{}.{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
             let started = protocol::send(&Record::Start {
                 id: id.clone(),
                 parent: Some(protocol::parent()),
@@ -417,8 +426,15 @@ impl Foreground {
         &mut self,
         child: &mut std::process::Child,
         display: &mut Display,
-        cancelling: bool,
+        monitor: &SignalMonitor,
     ) -> io::Result<Option<ExitStatus>> {
+        // Reaping and signalling must never race: the OS may reuse the pid
+        // as soon as waitpid succeeds. Never hold this lock during output.
+        let mut control = monitor.state.lock().unwrap();
+        let cancelling = control.cancel.is_some();
+        if cancelling && !control.forced {
+            return Ok(None);
+        }
         let pid = child.id() as libc::pid_t;
         let mut status = 0;
         // SAFETY: pid is our unreaped child. waitpid writes one int.
@@ -435,8 +451,10 @@ impl Foreground {
             return Ok(None);
         }
         if !libc::WIFSTOPPED(status) {
+            control.finished = true;
             return Ok(Some(ExitStatus::from_raw(status)));
         }
+        drop(control);
         if !cancelling {
             let needs_terminal = matches!(libc::WSTOPSIG(status), libc::SIGTTIN | libc::SIGTTOU);
             let restore = self.transferred || needs_terminal;
@@ -534,6 +552,85 @@ fn exited(_: libc::pid_t) -> bool {
     false
 }
 
+// Keep forwarding signals and enforcing the grace period even if a
+// terminal, diagnostic sink or event file has stopped accepting writes.
+#[derive(Default)]
+struct SignalState {
+    cancel: Option<(i32, Instant)>,
+    forced: bool,
+    finished: bool,
+}
+
+struct SignalMonitor {
+    state: Arc<Mutex<SignalState>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SignalMonitor {
+    fn start(pid: libc::pid_t, mut signals: signal_hook::iterator::Signals) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(SignalState::default()));
+        let shared = state.clone();
+        let worker = std::thread::Builder::new()
+            .name("clx-signals".into())
+            .spawn(move || {
+                loop {
+                    let mut control = shared.lock().unwrap();
+                    if control.finished || control.forced {
+                        break;
+                    }
+                    let mut stop = false;
+                    let mut cancel = None;
+                    for sig in signals.pending() {
+                        if sig == libc::SIGTSTP {
+                            stop = true;
+                        } else {
+                            cancel = Some(sig);
+                        }
+                    }
+                    let next = if let Some((_, deadline)) = control.cancel {
+                        if cancel.is_some() || Instant::now() >= deadline || exited(pid) {
+                            control.forced = true;
+                            Some(libc::SIGKILL)
+                        } else {
+                            None
+                        }
+                    } else if let Some(sig) = cancel {
+                        control.cancel = Some((sig, Instant::now() + Duration::from_secs(2)));
+                        Some(sig)
+                    } else {
+                        stop.then_some(libc::SIGSTOP)
+                    };
+                    if let Some(sig) = next {
+                        // SAFETY: poll holds this same lock while reaping the group leader.
+                        unsafe {
+                            libc::kill(-pid, sig);
+                        }
+                    }
+                    drop(control);
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+            })?;
+        Ok(Self {
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    fn cancellation(&self) -> Option<i32> {
+        self.state.lock().unwrap().cancel.map(|(sig, _)| sig)
+    }
+}
+
+impl Drop for SignalMonitor {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().finished = true;
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
 fn execute(
     mut command: Command,
     label: String,
@@ -571,7 +668,7 @@ fn execute(
             command.stdout(Stdio::piped());
         }
     }
-    let mut signals = signal_hook::iterator::Signals::new([
+    let signals = signal_hook::iterator::Signals::new([
         libc::SIGINT,
         libc::SIGTERM,
         libc::SIGHUP,
@@ -586,55 +683,38 @@ fn execute(
         Ok(child) => child,
         Err(error) => {
             drop(foreground);
-            let exit = launch_error(error)?;
+            let result = launch_error(error);
+            // Other launch errors are diagnosed by the CLI and exit 2.
+            let exit = result.as_ref().copied().unwrap_or(2);
             display.finish(&mut session, format, 0, exit, false, &mut log);
-            return Ok(exit);
+            return result;
         }
     };
     drop(write);
-    foreground.enable_writes()?;
-    let mut stdout = child.stdout.take().map(reader).transpose()?;
-    let mut stderr = child.stderr.take().map(reader).transpose()?;
+    let setup = (|| -> io::Result<_> {
+        foreground.enable_writes()?;
+        let stdout = child.stdout.take().map(reader).transpose()?;
+        let stderr = child.stderr.take().map(reader).transpose()?;
+        let monitor = SignalMonitor::start(child.id() as _, signals)?;
+        Ok((stdout, stderr, monitor))
+    })();
+    let (mut stdout, mut stderr, monitor) = match setup {
+        Ok(parts) => parts,
+        Err(error) => {
+            // SAFETY: setup failed before starting a monitor or reaping.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let start = Instant::now();
     let mut next = Duration::from_millis(150);
-    let mut cancellation = None;
     let status = loop {
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
-        let target = child.id() as i32;
-        let mut sig = 0;
-        let mut suspend = false;
-        for pending in signals.pending() {
-            if pending == libc::SIGTSTP {
-                suspend = true;
-            } else {
-                sig = pending;
-            }
-        }
-        if suspend && sig == 0 && cancellation.is_none() {
-            // Ctrl-Z goes to the host when the shell owns the pipeline.
-            // Stop workers first. poll() mirrors that stop to the shell
-            // and continues the entire group when the host is resumed.
-            unsafe {
-                libc::kill(-target, libc::SIGSTOP);
-            }
-        }
-        let force = cancellation
-            .is_some_and(|(_, deadline)| sig != 0 || elapsed >= deadline || exited(target));
-        if sig != 0 || force {
-            // SAFETY: target is the unreaped direct child or its own group.
-            unsafe {
-                libc::kill(-target, if force { libc::SIGKILL } else { sig });
-            }
-            if !force {
-                cancellation = Some((sig, elapsed + Duration::from_secs(2)));
-            }
-        }
-        let result = if cancellation.is_some() && !force {
-            None
-        } else {
-            foreground.poll(&mut child, &mut display, cancellation.is_some())?
-        };
+        let result = foreground.poll(&mut child, &mut display, &monitor)?;
         drain(&mut pipe, result.is_some(), |bytes| {
             session.feed(t, bytes, |event| {
                 if format != Format::Jsonl
@@ -660,7 +740,7 @@ fn execute(
         if let Some(status) = result {
             break status;
         }
-        if elapsed >= next && cancellation.is_none() {
+        if elapsed >= next && monitor.cancellation().is_none() {
             if format == Format::Jsonl {
                 display.snapshot(&session, t, None, &mut log);
             } else {
@@ -671,7 +751,8 @@ fn execute(
         std::thread::sleep(Duration::from_millis(10));
     };
     drop(foreground);
-    let exit = cancellation.map_or_else(|| code(status), |(sig, _)| 128 + sig as u8);
+    let cancellation = monitor.cancellation();
+    let exit = cancellation.map_or_else(|| code(status), |sig| 128 + sig as u8);
     let t = start.elapsed().as_secs() as u32;
     display.finish(
         &mut session,

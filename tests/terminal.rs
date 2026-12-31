@@ -228,3 +228,63 @@ fn background_writer_can_be_foregrounded_with_tostop() {
         "{screen}"
     );
 }
+
+#[test]
+fn stalled_terminal_does_not_delay_cancellation() {
+    use std::io::Read;
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_clx"));
+    let marker = std::env::temp_dir().join(format!("clx-stalled-{}", std::process::id()));
+    command.env("MARKER", &marker);
+    command.env_remove("CLX_PROGRESS_FD");
+    command.args([
+        "run",
+        "--format",
+        "terminal",
+        "--",
+        "sh",
+        "-ec",
+        r#"
+        trap '' TERM
+        (sleep 3; echo survived > "$MARKER") &
+        echo ready > "$MARKER"
+        exec yes
+    "#,
+    ]);
+    let mut host = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let start = Instant::now();
+    while !marker.exists() {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = host.kill();
+            panic!("worker never started");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Leave the terminal unread until after the worker's survival marker.
+    std::thread::sleep(Duration::from_millis(250));
+    // SAFETY: this test owns the unreaped host.
+    assert_eq!(
+        unsafe { libc::kill(host.process_id().unwrap() as _, libc::SIGTERM) },
+        0
+    );
+    std::thread::sleep(Duration::from_millis(3100));
+    let result = std::fs::read_to_string(&marker).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        while let Ok(1..) = reader.read(&mut buf) {}
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = host.kill();
+            panic!("host did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(pair.master);
+    drain.join().unwrap();
+    assert_eq!(result.trim(), "ready");
+}

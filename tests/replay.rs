@@ -182,3 +182,46 @@ fn resized_frame_erases_only_its_reflowed_rows() {
     terminal.process(screen.redraw(Vec::new(), (12, 8)).as_bytes());
     assert_eq!(terminal.screen().contents(), "history");
 }
+
+#[test]
+fn overflow_preserves_the_blocked_branch() {
+    let mut run = Run::default();
+    for (id, parent, label) in [
+        (1, None, "run"),
+        (2, Some(1), "A"),
+        (3, Some(2), "a"),
+        (4, Some(1), "B"),
+        (5, Some(4), "b1"),
+        (6, Some(4), "b2"),
+        (7, Some(1), "C"),
+        (8, Some(7), "approval"),
+    ] {
+        run.apply(
+            0,
+            Event::Start {
+                id,
+                parent,
+                label: label.into(),
+            },
+        );
+    }
+    run.apply(
+        1,
+        Event::Update {
+            id: 8,
+            state: State::Blocked {
+                kind: clx::execution::Blocker::Permission,
+            },
+            count: None,
+            detail: String::new(),
+        },
+    );
+    let rows = render::frame(&run, 2, 80, 24, false);
+    let i = rows
+        .iter()
+        .position(|row| row.contains("approval"))
+        .unwrap();
+    assert!(rows[i - 1].ends_with(" C"), "{rows:?}");
+    let compact = render::frame(&run, 2, 80, 3, false);
+    assert!(compact[1].contains("C › approval"), "{compact:?}");
+}

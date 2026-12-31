@@ -265,24 +265,50 @@ pub fn frame_at(
     } else {
         active.len()
     };
-    if show > 0
-        && !active[..show].iter().any(|a| a.id == run.focus().id)
-        && run.focus().id != root.id
-    {
-        let index = active.iter().position(|a| a.id == run.focus().id).unwrap();
-        active.swap(show - 1, index);
+    let total = active.len();
+    let focus = run.focus();
+    let mut compact = None;
+    if show > 0 && focus.id != root.id {
+        // Select the entire focused path first, then fill spare rows in
+        // tree order. Never indent a hidden branch under another parent.
+        let mut path: Vec<_> =
+            std::iter::successors(Some(focus), |a| a.parent.map(|id| &run.activities[&id]))
+                .take_while(|a| a.id != root.id)
+                .collect();
+        if path.len() > show || path.iter().any(|a| a.state == State::Done) {
+            path.reverse();
+            let mut item = focus.clone();
+            item.parent = Some(root.id);
+            item.label = path
+                .iter()
+                .map(|a| a.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" › ");
+            compact = Some(item);
+            active.retain(|a| a.id != focus.id);
+            active.truncate(show - 1);
+        } else {
+            let mut spare = show - path.len();
+            active.retain(|a| {
+                if path.iter().any(|p| p.id == a.id) {
+                    return true;
+                }
+                if spare == 0 {
+                    return false;
+                }
+                spare -= 1;
+                true
+            });
+        }
+    } else {
+        active.truncate(show);
     }
-    for a in &active[..show] {
+    for a in active.into_iter().chain(compact.as_ref()) {
         out.push(row(run, a, t, tick, cols, color));
     }
-    if active.len() > show && cap > show {
+    if total > show && cap > show {
         out.push(
-            truncate_str(
-                &format!("  + {} more active", active.len() - show),
-                cols,
-                "…",
-            )
-            .into_owned(),
+            truncate_str(&format!("  + {} more active", total - show), cols, "…").into_owned(),
         );
     }
     out

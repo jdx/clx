@@ -359,7 +359,11 @@ fn oversized_nested_labels_do_not_block_execution() {
 
 #[test]
 fn launch_errors_have_a_final_snapshot() {
-    for (program, code) in [("/clx-missing-command", 127), ("/", 126)] {
+    for (program, code) in [
+        ("/clx-missing-command", 127),
+        ("/", 126),
+        ("/bin/sh/tool", 2),
+    ] {
         let path =
             std::env::temp_dir().join(format!("clx-launch-{}-{code}.jsonl", std::process::id()));
         let out = clx()

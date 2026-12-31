@@ -16,13 +16,27 @@ fn producer() {
         return;
     }
     assert!(pipe::attach());
+    if mode == "nested" {
+        for name in ["First", "Second"] {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            assert_eq!(clx::execution::Host::new(name).run(command).unwrap(), 0);
+        }
+        return;
+    }
     if mode == "early" {
         for status in [ProgressStatus::Hide, ProgressStatus::Pending] {
             let parent = ProgressJobBuilder::new()
                 .activity("Parent")
                 .status(status)
                 .start();
-            let child = parent.add(ProgressJobBuilder::new().activity("Child").build());
+            let blank = parent.add(
+                ProgressJobBuilder::new()
+                    .activity("  ")
+                    .status(ProgressStatus::Pending)
+                    .build(),
+            );
+            let child = blank.add(ProgressJobBuilder::new().activity("Child").build());
             parent.update();
             parent.set_status(ProgressStatus::Running);
             child.set_status(ProgressStatus::Done);
@@ -76,7 +90,7 @@ fn producer() {
 
 #[test]
 fn only_explicit_activity_data_leaves_the_child() {
-    for mode in ["connected", "disabled", "early"] {
+    for mode in ["connected", "disabled", "early", "nested"] {
         let path =
             std::env::temp_dir().join(format!("clx-adapter-{}-{mode}.jsonl", std::process::id()));
         let out = Command::new(env!("CARGO_BIN_EXE_clx"))
@@ -98,6 +112,15 @@ fn only_explicit_activity_data_leaves_the_child() {
         assert!(out.status.success(), "{out:?}");
         if mode == "disabled" {
             assert!(events.is_empty());
+            continue;
+        }
+        if mode == "nested" {
+            let mut session = Session::new("Test".into());
+            session.feed(0, events.as_bytes(), |_| {});
+            assert_eq!(session.rejected, 0);
+            assert_eq!(session.run.activities.len(), 3);
+            assert_eq!(session.run.activities[&3].label, "Second");
+            assert_eq!(session.run.activities[&3].state, State::Done);
             continue;
         }
         if mode == "early" {

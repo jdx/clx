@@ -158,7 +158,7 @@ impl ProgressJobBuilder {
     /// This is independent of the local template and its properties.
     #[cfg(unix)]
     pub fn activity(mut self, label: impl Into<String>) -> Self {
-        self.activity = Some(super::pipe::Activity::new(label.into(), None));
+        self.activity = super::pipe::Activity::new(label.into(), None);
         self
     }
 
@@ -166,7 +166,7 @@ impl ProgressJobBuilder {
     /// transfers so the host can scale the counters for display.
     #[cfg(unix)]
     pub fn activity_with_unit(mut self, label: impl Into<String>, unit: impl Into<String>) -> Self {
-        self.activity = Some(super::pipe::Activity::new(label.into(), Some(unit.into())));
+        self.activity = super::pipe::Activity::new(label.into(), Some(unit.into()));
         self
     }
 

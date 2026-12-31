@@ -39,7 +39,7 @@ and drains pending data without waiting for every inherited writer to close.
 ```
 
 - IDs are unique for the entire run, 1–64 ASCII letters, digits or `_.:-`.
-  Reserve `root` for the host and `clx.<pid>` for nested hosts. Qualify
+  Reserve `root` for the host and `clx.<pid>.<counter>` for nested hosts. Qualify
   IDs with a process ID or a unique invocation ID when running in parallel.
 - Start requires an ID and a nonempty label. The parent must already be
   running. A missing parent field means root, so explicitly copy the
