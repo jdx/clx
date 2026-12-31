@@ -345,13 +345,19 @@ impl Display {
 // An attached PTY isn't necessarily our controlling terminal. Never
 // take it from another foreground job.
 struct Foreground {
-    supervisor: Option<libc::pid_t>,
+    supervisor: libc::pid_t,
+    terminal: Option<libc::c_int>,
     transferred: bool,
     original_mask: Option<SigSet>,
 }
 
 impl Foreground {
     fn current() -> Self {
+        // Redirected stdin can still leave a terminal writer subject to
+        // SIGTTOU. Only the supervisor uses these fallback descriptors.
+        let terminal = [libc::STDIN_FILENO, libc::STDERR_FILENO, libc::STDOUT_FILENO]
+            .into_iter()
+            .find(|&fd| unsafe { libc::tcgetpgrp(fd) > 0 });
         // SAFETY: both calls take only integer arguments.
         let foreground = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
         let group = unsafe { libc::getpgrp() };
@@ -364,7 +370,8 @@ impl Foreground {
                 && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO
         };
         Self {
-            supervisor: (foreground > 0).then_some(group),
+            supervisor: group,
+            terminal,
             transferred: foreground == group && !pipeline,
             original_mask: None,
         }
@@ -406,31 +413,31 @@ impl Foreground {
             return Ok(Some(ExitStatus::from_raw(status)));
         }
         if !cancelling {
-            let wants_input = libc::WSTOPSIG(status) == libc::SIGTTIN;
-            let restore = self.transferred || wants_input;
+            let needs_terminal = matches!(libc::WSTOPSIG(status), libc::SIGTTIN | libc::SIGTTOU);
+            let restore = self.transferred || needs_terminal;
             if self.transferred
-                && let Some(owner) = self.supervisor
+                && let Some(fd) = self.terminal
             {
                 display.clear();
-                set_foreground(owner)?;
+                set_foreground(fd, self.supervisor)?;
                 self.transferred = false;
             }
-            let owns_terminal = || {
-                self.supervisor.is_some_and(|owner| {
+            let owned_terminal = || {
+                self.terminal.filter(|&fd| {
                     // SAFETY: tcgetpgrp reads the current foreground group.
-                    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == owner }
+                    unsafe { libc::tcgetpgrp(fd) == self.supervisor }
                 })
             };
-            // A background reader reports SIGTTIN to the shell. A pipeline
-            // which already owns the terminal can pass input directly.
-            if !(wants_input && owns_terminal()) {
+            // A background reader or writer needs fg before it can resume.
+            // A pipeline already in the foreground can pass access directly.
+            if !(needs_terminal && owned_terminal().is_some()) {
                 // SAFETY: suspend only this supervisor until fg or bg.
                 unsafe {
                     libc::raise(libc::SIGSTOP);
                 }
             }
-            if restore && owns_terminal() {
-                set_foreground(pid)?;
+            if restore && let Some(fd) = owned_terminal() {
+                set_foreground(fd, pid)?;
                 self.transferred = true;
                 self.enable_writes()?;
             }
@@ -446,9 +453,9 @@ impl Foreground {
 impl Drop for Foreground {
     fn drop(&mut self) {
         if self.transferred
-            && let Some(group) = self.supervisor
+            && let Some(fd) = self.terminal
         {
-            let _ = set_foreground(group);
+            let _ = set_foreground(fd, self.supervisor);
         }
         if let Some(mask) = self.original_mask.take() {
             let _ = mask.thread_set_mask();
@@ -459,7 +466,7 @@ impl Drop for Foreground {
 // Called from pre_exec as well as Drop. Only async-signal-safe functions.
 // Both transfers are initiated from the background, so block SIGTTOU
 // temporarily and restore the caller's signal mask before returning.
-fn set_foreground(group: libc::pid_t) -> io::Result<()> {
+fn set_foreground(fd: libc::c_int, group: libc::pid_t) -> io::Result<()> {
     // SAFETY: sigemptyset initializes set; sigprocmask initializes old on
     // success. All pointers remain valid for the duration of each call.
     unsafe {
@@ -471,7 +478,7 @@ fn set_foreground(group: libc::pid_t) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
-        let failed = libc::tcsetpgrp(libc::STDIN_FILENO, group) < 0;
+        let failed = libc::tcsetpgrp(fd, group) < 0;
         let error = failed.then(io::Error::last_os_error);
         if libc::sigprocmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) < 0 {
             return Err(io::Error::last_os_error());
@@ -527,7 +534,7 @@ fn execute(
                 return Err(io::Error::last_os_error());
             }
             if transfer {
-                set_foreground(libc::getpid())?;
+                set_foreground(libc::STDIN_FILENO, libc::getpid())?;
             }
             Ok(())
         });

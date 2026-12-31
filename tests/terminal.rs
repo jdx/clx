@@ -203,3 +203,28 @@ fn background_reader_can_be_foregrounded() {
     assert_eq!(exit, 0, "{screen}");
     assert!(screen.contains("worker=answer"), "{screen}");
 }
+
+#[test]
+fn background_writer_can_be_foregrounded_with_tostop() {
+    let (exit, screen) = terminal(
+        r#"
+        stty tostop
+        # On macOS the interrupted first write can return EINTR.
+        for input in /dev/tty /dev/null; do
+            "$CLX" run --format ci -- sh -c 'echo first || :; echo writer-resumed' <"$input" &
+            wait "$!"
+            fg || exit 1
+        done
+    "#,
+        Action::Shell,
+    );
+    assert_eq!(exit, 0, "{screen}");
+    assert_eq!(
+        screen
+            .lines()
+            .filter(|&line| line == "writer-resumed")
+            .count(),
+        2,
+        "{screen}"
+    );
+}
