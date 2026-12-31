@@ -286,3 +286,53 @@ fn compact_focus_prioritizes_the_blocker_and_counts_each_job_once() {
         "{done}"
     );
 }
+
+#[test]
+fn compact_rows_explain_blockers_waits_and_failures_before_ancestry() {
+    let mut run = Run::default();
+    for (id, parent, label) in [
+        (1, None, "run"),
+        (2, Some(1), "Parent"),
+        (3, Some(2), "Check"),
+        (4, Some(1), "Fetch"),
+    ] {
+        run.apply(
+            0,
+            Event::Start {
+                id,
+                parent,
+                label: label.into(),
+            },
+        );
+    }
+    for (state, detail, expected) in [
+        (
+            State::Blocked {
+                kind: clx::execution::Blocker::Question,
+            },
+            "Use cache?",
+            "Use cache?",
+        ),
+        (
+            State::Waiting { on: 4 },
+            "metadata",
+            "Fetch idle 12s · metadata",
+        ),
+        (State::Failed, "invalid manifest", "invalid manifest"),
+    ] {
+        run.apply(
+            2,
+            Event::Update {
+                id: 3,
+                state,
+                count: None,
+                detail: detail.into(),
+            },
+        );
+        let lines = render::frame(&run, 12, 80, 3, false);
+        assert!(
+            lines[1].contains(&format!("{expected} ‹ Parent")),
+            "{lines:?}"
+        );
+    }
+}

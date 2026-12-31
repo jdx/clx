@@ -7,6 +7,14 @@ fn time(t: u32) -> String {
     format!("{}:{:02}", t / 60, t % 60)
 }
 
+fn blocker_reason(kind: Blocker) -> &'static str {
+    match kind {
+        Blocker::Permission => "needs permission",
+        Blocker::Auth => "needs sign-in",
+        Blocker::Question => "needs an answer",
+    }
+}
+
 fn summary(a: &Activity) -> String {
     match &a.count {
         None => a.detail.clone(),
@@ -41,7 +49,8 @@ fn status(run: &Run, t: u32) -> String {
     let a = run.focus();
     let mut line = format!("{}  {}", a.label, summary(a)).trim_end().to_owned();
     if let State::Blocked { kind } = a.state {
-        line.push_str(&format!(" · needs {kind:?}").to_lowercase());
+        line.push_str(" · ");
+        line.push_str(blocker_reason(kind));
     }
     if let State::Waiting { on } = a.state {
         let dependency = &run.activities[&on];
@@ -128,6 +137,21 @@ fn tint(s: &str, code: &str, color: bool) -> String {
     }
 }
 
+fn row_detail(run: &Run, a: &Activity, t: u32) -> String {
+    let detail = summary(a);
+    if let State::Waiting { on } = a.state {
+        let dep = &run.activities[&on];
+        let wait = format!("{} idle {}s", dep.label, t.saturating_sub(dep.changed_at));
+        if detail.is_empty() {
+            wait
+        } else {
+            format!("{wait} · {detail}")
+        }
+    } else {
+        detail
+    }
+}
+
 fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -> String {
     let (icon, code) = match a.state {
         State::Done => ("✓", "32"),
@@ -144,15 +168,11 @@ fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -
     } else {
         label
     };
-    let mut detail = summary(a);
+    let mut detail = row_detail(run, a, t);
     if let State::Blocked { kind } = a.state
         && detail.is_empty()
     {
-        detail = format!("needs {kind:?}").to_lowercase();
-    }
-    if let State::Waiting { on } = a.state {
-        let dep = &run.activities[&on];
-        detail = format!("{} idle {}s · {detail}", dep.label, t - dep.changed_at);
+        detail = blocker_reason(kind).into();
     }
     let remaining = cols.saturating_sub(width(&head) + 2);
     let mut line = tint(
@@ -193,19 +213,30 @@ fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -
 
 // Keep the job and reason readable first. Only count ancestors actually
 // represented on this line, and never include a completed job in the tally.
-fn compact_focus(path: &[&Activity], cols: usize, color: bool) -> (String, usize) {
+fn compact_focus(
+    run: &Run,
+    t: u32,
+    path: &[&Activity],
+    cols: usize,
+    color: bool,
+) -> (String, usize) {
     let focus = path[0];
     let (icon, reason, code) = match focus.state {
-        State::Blocked { kind } => ("!", format!("needs {kind:?}").to_lowercase(), "33"),
-        State::Waiting { .. } => ("…", "waiting".into(), "33"),
-        State::Failed => ("×", "failed".into(), "31"),
+        State::Blocked { kind } => ("!", blocker_reason(kind), "33"),
+        State::Waiting { .. } => ("…", "waiting", "33"),
+        State::Failed => ("×", "failed", "31"),
         _ => unreachable!("only exceptional states receive focus"),
     };
-    let budget = cols.saturating_sub(6 + width(&reason)).max(1);
+    let budget = cols.saturating_sub(6 + width(reason)).max(1);
     let mut line = format!(
         "  {icon} {}  {reason}",
         truncate_str(&focus.label, budget, "…")
     );
+    let detail = row_detail(run, focus, t);
+    if !detail.is_empty() && detail != reason {
+        line.push_str(" · ");
+        line.push_str(&detail);
+    }
     let mut represented = 1;
     for parent in &path[1..] {
         let available = cols.saturating_sub(width(&line) + 3);
@@ -310,7 +341,7 @@ pub fn frame_at(
                 .take_while(|a| a.id != root.id)
                 .collect();
         if path.len() > show || path.iter().any(|a| a.state == State::Done) {
-            compact = Some(compact_focus(&path, cols, color));
+            compact = Some(compact_focus(run, t, &path, cols, color));
             // The focus is now a standalone line. Only show independent
             // top-level siblings so no child appears under the wrong job.
             active.retain(|a| a.parent == Some(root.id) && !path.iter().any(|p| p.id == a.id));
