@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>clx · Terminal progress for Rust</title>
+<title>clx · Shared terminal progress</title>
 <meta name="description" content="Build progress bars, spinners and nested jobs with clx. Try a terminal preview, run a Rust example, and choose what shows up in CI logs.">
 <meta name="theme-color" content="#121614">
 <link rel="canonical" href="https://clx.jdx.dev/">
@@ -15,9 +15,9 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap">
 <a class="brand" href="#overview"><img src="mark.svg" alt="" width="30" height="30">clx</a>
-<a class="version" href="https://github.com/jdx/clx/releases/tag/v3.0.7">v3.0.7</a>
+<a class="version" href="https://github.com/jdx/clx/releases">v4 guide</a>
 <div class="tools">
-<a href="https://docs.rs/clx/3.0.7/clx/">API reference ↗</a>
+<a href="https://docs.rs/clx/latest/clx/">API reference ↗</a>
 <a href="https://github.com/jdx/clx">GitHub ↗</a>
 <button id="theme" aria-label="Switch color theme" title="Switch color theme" hidden>◐</button>
 <button id="menu" aria-expanded="false" aria-controls="nav">Menu</button>
@@ -28,6 +28,7 @@
 <h2>Start here</h2>
 <a href="#overview" aria-current="location">Overview</a>
 <a href="#install">Installation</a>
+<a href="#commands">Run a command</a>
 <a href="#first-job">Your first job</a>
 <h2>Guides</h2>
 <a href="#nested">Nested jobs</a>
@@ -35,17 +36,18 @@
 <a href="#stages">Multiple stages</a>
 <a href="#output">CI and agents</a>
 <a href="#diagnostics">Diagnostics</a>
-<h2>Development</h2>
-<a href="#preview">clx 4 <small>Preview</small></a>
+<h2>Reference</h2>
+<a href="#protocol">CLX/1 protocol</a>
+<a href="https://github.com/jdx/clx/blob/main/v4.md">Migrate to v4 ↗</a>
 <a href="https://github.com/jdx/clx/tree/main/examples">Examples ↗</a>
 <a href="https://crates.io/crates/clx">crates.io ↗</a>
 </nav>
 <main id="main">
 <section id="overview">
-<div class="eyebrow">clx / Rust library</div>
-<h1>Terminal progress<br>for Rust<span>.</span></h1>
-<p class="lead">Show what your CLI is doing. Give parallel jobs their own rows, update them in place, and switch to plain text for CI.</p>
-<div class="actions"><a class="primary" href="#install">Get started <span>↓</span></a><a href="https://docs.rs/clx/3.0.7/clx/progress/">Browse the API ↗</a></div>
+<div class="eyebrow">clx / CLI and Rust library</div>
+<h1>One display for<br>parallel jobs<span>.</span></h1>
+<p class="lead">Track a build, a Python test suite and a Rust CLI in one terminal. Keep command output separate and send concise updates to CI and coding agents.</p>
+<div class="actions"><a class="primary" href="#install">Get started <span>↓</span></a><a href="https://docs.rs/clx/latest/clx/progress/">Browse the API ↗</a></div>
 <figure>
 <div class="toolbar">
 <div role="group" aria-label="Preview mode"><button aria-pressed="true" id="tty">Terminal</button><button aria-pressed="false" id="ci">CI log</button></div>
@@ -60,11 +62,29 @@
 </section>
 <section id="install">
 <h2>Installation</h2>
-<p>Add clx to a Rust project using Rust 1.88 or later.</p>
-<pre data-lang="Shell"><code>cargo add clx@3</code></pre>
-<p>Or add the dependency directly to <code>Cargo.toml</code>.</p>
+<p>Install the CLI from the main branch with Rust 1.97 or later. Run a demo to see parallel work, a stalled download and its recovery.</p>
+<pre data-lang="Shell"><code>cargo install --git https://github.com/jdx/clx --locked
+clx demo fleet</code></pre>
+<p>For a Rust application, use the same source.</p>
+<pre data-lang="Shell"><code>cargo add clx --git https://github.com/jdx/clx</code></pre>
+<p>Once v4 is on crates.io, use <code>cargo install clx --version 4 --locked</code> for the CLI or add the published library to <code>Cargo.toml</code>.</p>
 <pre data-lang="Cargo.toml"><code>[dependencies]
-clx = "3"</code></pre>
+clx = "4"</code></pre>
+</section>
+<section id="commands">
+<h2>Run a command</h2>
+<p>On macOS and Linux, wrap a command in <code>clx run</code>. Each worker reports its own progress. The outermost host draws the rows. Windows supports the demos and standalone Rust jobs.</p>
+<pre data-lang="Shell"><code>clx run -- sh -ec '
+  clx start --id docs --total 2 "Build docs"
+  clx message docs "Render pages"
+  sleep 1
+  clx advance docs
+  clx message docs "Index search"
+  sleep 1
+  clx advance docs
+  clx finish docs
+'</code></pre>
+<p>Helpers stay silent outside a host. Use <code>clx run --rex -- COMMAND</code> to send OSC 7501 status to a compatible terminal. See the <a href="https://github.com/jdx/clx/blob/main/execution.md">execution guide</a> for concurrent workers and nested commands.</p>
 </section>
 <section id="first-job">
 <h2>Your first job</h2>
@@ -112,7 +132,7 @@ fn main() {
     build.set_status(ProgressStatus::Done);
     progress::stop();
 }</code></pre>
-<p>Use <code>job.println()</code> for a line that should stay in scrollback while progress updates. Choose what remains on screen with <a href="https://docs.rs/clx/3.0.7/clx/progress/enum.ProgressJobDoneBehavior.html">ProgressJobDoneBehavior</a>.</p>
+<p>Use <code>job.println()</code> for a line that should stay in scrollback while progress updates. Choose what remains on screen with <a href="https://docs.rs/clx/latest/clx/progress/enum.ProgressJobDoneBehavior.html">ProgressJobDoneBehavior</a>.</p>
 <dl>
 <dt>Keep</dt><dd>Leave the job and its children visible. This is the default.</dd>
 <dt>Collapse</dt><dd>Keep the parent and hide the finished group’s children.</dd>
@@ -157,6 +177,10 @@ fn main() {
 </section>
 <section id="output">
 <h2>CI and agents</h2>
+<p>The CLI detects coding agents even when they allocate a terminal. Force append-only output with <code>--format ci</code> or choose fewer updates with <code>--format agent</code>. For structured output, give clx a new file and keep stdout available for results.</p>
+<pre data-lang="Shell"><code>clx run --format agent -- ./ci.sh
+clx run --format jsonl --events run.jsonl -- ./ci.sh</code></pre>
+<p>Snapshots distinguish a dependency wait from a request for user input. The last snapshot includes the command exit code.</p>
 <p>Keep stdout available for command results. When a log collector or coding agent captures the terminal, choose text output before starting jobs. Some collectors allocate a pseudo-terminal, so a TTY check alone can miss them.</p>
 <pre data-lang="Rust"><code>use clx::progress::{set_output, ProgressOutput};
 
@@ -175,15 +199,33 @@ set_output(ProgressOutput::Text);</code></pre>
 <pre data-lang="Shell"><code>CLX_TRACE_LOG=frames.jsonl cargo run --quiet</code></pre>
 <p>Set <code>CLX_TRACE_RAW=1</code> to keep ANSI escapes. Traces can contain filenames, messages and other job data. Review them before sharing.</p>
 </section>
-<section id="preview"><div class="eyebrow">Unreleased · Design preview</div>
-<h2>clx 4</h2>
-<p>What if a shell script, a Python test runner and a Rust build could share one progress display? The clx 4 prototype explores a dedicated pipe for progress events. A parent command draws the rows while child processes keep their regular output streams.</p>
-<p>The proposed CLX/1 protocol uses one JSON object per line. This example shows a worker reporting a two-step job.</p>
-<pre data-lang="Draft JSONL"><code>{"event":"start","id":"docs","label":"Build docs","total":2}
-{"event":"advance","id":"docs"}
-{"event":"advance","id":"docs"}
-{"event":"finish","id":"docs","outcome":"success"}</code></pre>
-<p>The protocol and command names may change. The published 3.x crate provides the Rust API described above.</p></section>
+<section id="protocol">
+<h2>CLX/1 protocol</h2>
+<p>Rust jobs can call <code>clx::progress::pipe::attach()</code> at startup on Unix, then add <code>.activity("Build docs")</code> to a job builder. The parent sees only public labels, counts, status and explicit <code>activity_message()</code> details.</p>
+<p>Other languages need only an inherited pipe. This Python worker reports a two-step job under the current task. Run it with <code>clx run -- python3 worker.py</code>.</p>
+<pre data-lang="worker.py"><code>import json, os, time
+
+fd = os.getenv("CLX_PROGRESS_FD") if os.getenv("CLX_PROTOCOL_VERSION") == "1" else None
+
+def emit(event, **fields):
+    global fd
+    if fd is None:
+        return
+    data = dict(event=event, id="docs", **fields)
+    line = (json.dumps(data) + "\n").encode()
+    try:
+        os.write(int(fd), line)
+    except BrokenPipeError:
+        fd = None
+
+emit("start", parent=os.getenv("CLX_PARENT_ID"),
+     label="Build docs", total=2)
+for _ in range(2):
+    time.sleep(1)
+    emit("advance")
+emit("finish", outcome="success")</code></pre>
+<p>Keep each record within 512 bytes, including its newline, and write it in a single call. Give concurrent workers unique IDs. See the <a href="https://github.com/jdx/clx/blob/main/protocol.md">CLX/1 reference</a> for all events and transport limits.</p>
+</section>
 <footer><a href="https://jdx.dev/">Built by @jdx</a><a href="https://github.com/jdx/clx/issues">Report an issue ↗</a></footer>
 </main></div>
 </body></html>

@@ -3,12 +3,13 @@ name = "clx"
 version = "3.0.7"
 edition = "2024"
 authors = ["jdx"]
-description = "Components for CLI applications"
+description = "Terminal progress for Rust and nested command-line programs"
 license = "MIT"
 repository = "https://github.com/jdx/clx"
 readme = "README.md"
-include = ["examples/**/*.rs", "src/**/*.rs"]
-rust-version = "1.88"
+homepage = "https://clx.jdx.dev"
+include = ["src/**", "examples/**", "tests/**", "README.md", "execution.md", "protocol.md", "v4.md", "LICENSE*"]
+rust-version = "1.97"
 
 [features]
 default = []
@@ -16,6 +17,9 @@ log = ["dep:log"]
 
 [dependencies]
 console = "0.16"
+ctrlc = "3"
+is_ci = "1"
+mise-agent-env = "2026.12.1"
 log = { version = "0.4", optional = true, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,14 +30,15 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
 nix = { version = "0.32", features = ["signal", "user"] }
 
 [dev-dependencies]
+vt100 = "0.18.0"
 test-log = "0.2"
 
 [target.'cfg(unix)'.dev-dependencies]
 portable-pty = "0.9.0"
-vt100 = "0.18.0"
 
 [[example]]
 name = "log_integration"

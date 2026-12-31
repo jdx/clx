@@ -1,0 +1,213 @@
+# Running commands with clx 4
+
+Run independent programs under one live display with `clx run`, or replay
+a deterministic simulation with `clx demo`. The live host executes the
+command you supply. The demos only replay synthetic events.
+
+Install from this checkout with `cargo install --path . --locked`.
+The Rust library and
+binary ship in the same crate and require Rust 1.97 or newer. The live
+pipe works on Unix. The demos also run on Windows.
+
+## Run a mixed-language project
+
+On macOS or Linux with Bash, Python 3 and Node.js 18+ on PATH, run these
+commands from the repository root.
+
+```sh
+cargo build --bins --examples
+./target/debug/clx run -- ./examples/ci.sh
+```
+
+The script starts three concurrent workers. Python and Node write JSON lines
+using their standard libraries. The Rust example runs inside another
+`clx run`, which attaches to the existing display. The processes do simulated
+work and finish in about four seconds. The JavaScript diagnostic goes to
+stderr and the script's ordinary result goes to stdout.
+
+```sh
+./target/debug/clx run --format agent -- ./examples/ci.sh
+./target/debug/clx run --events run.jsonl -- ./examples/ci.sh
+```
+
+The event path must be new. It contains accepted worker records, including
+their public labels and messages. No command output is recorded. See
+[CLX/1](protocol.md) for pipe inheritance, producer examples and limits.
+
+## Instrument a shell script
+
+Put the built executable on PATH and run the script under `clx run`.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+clx run -- sh -ec '
+  clx start --id build --total 2 --unit stages "Build"
+  clx message build "Compiling"
+  sleep 1
+  clx advance build
+  clx message build "Linking"
+  sleep 1
+  clx advance build
+  clx finish build
+'
+```
+
+Use `clx progress build 1 2` for an absolute count. A helper with no
+compatible host exits silently. The executable still needs to be installed
+for scripts that call it. Scripts using the wire format directly need no
+install. A helper process cannot change the surrounding shell environment,
+so export `CLX_PARENT_ID=build` for children or use `--parent build` on start.
+
+## Connect a Rust CLI
+
+Use a path dependency on this checkout or add `clx = "4"` after release. On Unix call
+`clx::progress::pipe::attach()` before starting any jobs. It returns false
+without a compatible host, so the same binary can run on its own.
+
+```rust
+use clx::progress::{self, ProgressJobBuilder, ProgressStatus, pipe};
+
+pipe::attach();
+let check = ProgressJobBuilder::new()
+    .activity("Check")
+    .prop("message", "Checking files")
+    .progress_total(1)
+    .progress_current(0)
+    .start();
+let lint = check.add(ProgressJobBuilder::new().activity("Lint").build());
+lint.activity_message("checking imports");
+lint.set_status(ProgressStatus::Done);
+check.increment(1);
+check.set_status(ProgressStatus::Done);
+progress::stop();
+```
+
+While attached, the parent draws the display. Local templates, properties
+and `message()` stay private. Only explicitly labeled jobs report progress.
+Use `activity_message()` for public details and `println()` for diagnostics.
+`Quiet` still suppresses output. A hidden or pending job starts reporting
+when it becomes active or a labeled child starts. After the first terminal status, hiding or removal, create
+a fresh job for new work. CLX/1 maps warnings to success.
+
+Use `activity_with_unit("Download", "bytes")` for transfers. The adapter
+samples large counters at 75 ms intervals, preserving changes of total,
+resets, the final value and counts of 100 or fewer. The display scales
+bytes to KiB, MiB or GiB and drops the full bar when the next phase begins.
+
+## Embed the host
+
+The Unix `Host` API accepts a regular Rust command. It detects terminal,
+CI and agent output automatically. Pass a short public label and run it
+in a dedicated supervisor process that owns signal handling.
+
+```rust
+use clx::execution::{Format, Host};
+use std::process::Command;
+
+fn main() -> std::io::Result<std::process::ExitCode> {
+    let mut command = Command::new("sh");
+    command.args(["-ec", "clx start --id test Tests; clx finish test"]);
+    let status = Host::new("Check project")
+        .format(Format::detect())
+        .run(command)?;
+    Ok(status.into())
+}
+```
+
+For a live terminal, `--rex` or `.rex(true)` enables OSC 7501 status.
+The host also reports progress through OSC 9;4 on supported terminals.
+A child that needs user input can signal `clx blocked test permission`
+and later `clx resume test`. A dependency wait uses `clx waiting test build`
+where `build` identifies a running activity. Only the former sets
+`requires_human` in a snapshot. Neither command reads stdin or approves work.
+
+A task runner can send one start and finish per task using
+`clx::progress::pipe::send`. Set `CLX_PARENT_ID` **on that task's command**
+to the ID in its start record. Siblings can run in parallel without
+changing the parent process environment. A child that only writes normal
+output needs no changes. A runner that owns its own event loop can feed
+received bytes to `clx::execution::protocol::Session` and use
+`clx::execution::render` directly.
+
+## CI and coding agents
+
+```sh
+clx run --format ci -- ./examples/ci.sh
+clx run --format agent -- ./examples/ci.sh
+clx run --format jsonl --events snapshots.jsonl -- ./examples/ci.sh
+```
+
+Agent detection takes precedence over a PTY. The CI and agent modes write
+plain milestones to stderr. Agent mode samples changed progress every 30
+seconds, CI every five. Both report changes of focus and the final result.
+JSONL mode writes live snapshots to a new file, including the exit code
+on the final line. The command retains stdout and stderr. Without
+`--format jsonl`, `--events` saves accepted worker records instead.
+
+## Replay a simulation
+
+From this directory, run the following commands in an interactive terminal.
+
+```sh
+cargo build
+./target/debug/clx demo fleet
+./target/debug/clx demo install --speed 3
+./target/debug/clx demo build --speed 3
+./target/debug/clx demo check --speed 2
+```
+
+| Scenario | Simulated duration | What to look for |
+| --- | ---: | --- |
+| fleet | 126s | Two batches, a stalled LLVM transfer, seven waiting installs and a recovery |
+| install | 19s | Aube-style cache reuse, aggregate throughput and eight overlapping downloads in five visible slots |
+| build | 31s | jdix-style nested work with a simulated permission wait from 20s to 27s |
+| check | 9s | A compiler diagnostic survives nested mbx, hk and mise failures. This demo intentionally exits 1. |
+
+The interactive default runs at 10× speed. Ctrl-C exits with status 130.
+Use `--at` to inspect one instant without waiting. Compare the same instant
+across views with these commands.
+
+```sh
+./target/debug/clx demo fleet --at 72 --format terminal
+./target/debug/clx demo fleet --at 72 --format agent
+./target/debug/clx demo fleet --at 72 --format jsonl
+./target/debug/clx demo build --at 22 --format jsonl
+```
+
+## Demo output contracts
+
+- Auto mode checks for a coding agent before treating a TTY as interactive.
+  CI and captured stderr receive append-only output. Explicit formats override
+  detection. A terminal replay redirected to a pipe prints its final frame.
+- Human, CI and agent views write to stderr. Agent logs sample less often than
+  CI. Transitions into a known wait, a human blocker, recovery or failure
+  appear immediately. A simulation only advances through its recorded states.
+- JSONL writes complete snapshots to stdout at milestones. Each includes the
+  simulated time, event sequence, root, active or failed children, focus ID and
+  whether a person is needed. A dependency wait identifies the activity being
+  waited on. Use `--at` for a single snapshot. No view reads stdin.
+- Add `--rex` to a live terminal demo to emit simulated OSC 7501 program
+  status. This can leave a completion or error indicator in the terminal.
+  Only fixed state names, the app name and aggregate percentages are sent.
+  Ctrl-C reports idle. There is no resume command.
+- Invalid arguments exit 2. A snapshot taken before the simulated failure
+  exits 0. All noninteractive views run immediately unless given `--speed`.
+
+## Implementation and limits
+
+`src/execution/demo.rs` supplies public fixture events, `src/execution/mod.rs` folds them into
+a run, and `src/execution/render.rs` selects and formats the visible work. `src/bin/clx/main.rs`
+owns the replay clock and output streams. The fixtures model Aube and jdix
+behavior locally. Neither application is a dependency. The live host in `src/execution/host.rs` validates
+incoming events through `src/execution/protocol.rs` before feeding the same renderer.
+There is no SSH transport, automatic history or live approval handler yet.
+
+```sh
+cargo fmt --check
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+```
+
+The tests replay frames through a VT100 emulator at 40, 80 and 120 columns,
+check the text left after completion, and verify the distinction between
+a dependency wait and a permission request.

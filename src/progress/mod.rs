@@ -330,7 +330,10 @@ mod flex;
 mod format;
 mod job;
 mod output;
+#[cfg(unix)]
+pub mod pipe;
 mod render;
+pub(crate) use render::rendered_height;
 mod spinners;
 mod state;
 mod tera_setup;

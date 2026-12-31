@@ -1,8 +1,40 @@
 # clx
 
-Components for building CLI applications in Rust with rich terminal output.
+One progress display for parallel commands. Use clx as a Rust library or
+run shell, Python, JavaScript and Rust workers under the same CLI.
 
 [Documentation](https://clx.jdx.dev/) · [API reference](https://docs.rs/clx/)
+
+## Try the CLI
+
+Use Rust 1.97 or newer. From this checkout, run the following commands.
+
+```sh
+cargo install --path . --locked
+clx demo fleet
+```
+
+On Unix, the outermost `clx run` draws the display. Workers can report
+progress while keeping stdout available for results.
+
+```sh
+clx run -- sh -ec '
+  clx start --id docs --total 2 "Build docs"
+  clx message docs "Render pages"
+  sleep 1
+  clx advance docs
+  clx message docs "Index search"
+  sleep 1
+  clx advance docs
+  clx finish docs
+'
+```
+
+Try `--format agent` for short progress reports or
+`--format jsonl --events run.jsonl` for machine-readable snapshots.
+The [execution guide](execution.md) covers embedding a host and joining
+it from Rust. See [CLX/1](protocol.md) to implement a worker without
+installing a library, or [migrating to v4](v4.md) to upgrade from clx 3.
 
 ## Features
 
@@ -13,11 +45,12 @@ Components for building CLI applications in Rust with rich terminal output.
 
 ## Installation
 
-Add to your `Cargo.toml`:
+After the v4 release, install the binary with `cargo install clx --version 4 --locked`
+or add the library to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-clx = "3"
+clx = "4"
 ```
 
 ## Usage
