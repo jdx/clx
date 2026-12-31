@@ -163,7 +163,7 @@ fn run() -> io::Result<u8> {
     let speed = speed.or(live.then_some(10));
     let mut events = trace.0.into_iter().peekable();
     let mut run = Run::default();
-    let mut prev = 0;
+    let mut screen = render::Screen::default();
     let mut last_rex = String::new();
     let mut last_state = None;
     let mut last_phase = None;
@@ -177,7 +177,9 @@ fn run() -> io::Result<u8> {
             run.apply(when, event);
         }
         if CANCELLED.load(Ordering::Relaxed) {
-            write!(stderr, "{}", render::repaint(prev, &[]))?;
+            if !screen.is_empty() {
+                write!(stderr, "{}", screen.redraw(Vec::new(), term.size()))?;
+            }
             if rex {
                 write!(stderr, "\x1b]7501;state=idle:app=clx\x1b\\")?;
             }
@@ -215,8 +217,7 @@ fn run() -> io::Result<u8> {
                         last_rex = status;
                     }
                 }
-                write!(stderr, "{}", render::repaint(prev, &lines))?;
-                prev = lines.len();
+                write!(stderr, "{}", screen.redraw(lines, (height, width)))?;
                 if t == end {
                     writeln!(stderr)?;
                 }

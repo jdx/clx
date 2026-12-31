@@ -170,3 +170,15 @@ fn compact_terminals_preserve_focus_and_wrap_diagnostics() {
             .all(|line| console::measure_text_width(line) < 10)
     );
 }
+
+#[test]
+fn resized_frame_erases_only_its_reflowed_rows() {
+    let mut screen = render::Screen::default();
+    screen.redraw(vec!["one".into(), "1234567890abcdef".into()], (12, 40));
+    let mut terminal = vt100::Parser::new(12.try_into().unwrap(), 8.try_into().unwrap(), 0);
+    terminal.process(b"history\r\none\r\n1234567890abcdef");
+    terminal.process(screen.redraw(vec!["done".into()], (12, 8)).as_bytes());
+    assert_eq!(terminal.screen().contents(), "history\ndone");
+    terminal.process(screen.redraw(Vec::new(), (12, 8)).as_bytes());
+    assert_eq!(terminal.screen().contents(), "history");
+}

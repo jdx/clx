@@ -313,6 +313,37 @@ pub fn rex(run: &Run) -> String {
     format!("\x1b]7501;{fields}\x1b\\")
 }
 
+/// Tracks the visible frame, including reflow when the terminal narrows.
+/// Keep one instance per terminal and clear it before printing other output.
+#[derive(Default)]
+pub struct Screen {
+    lines: Vec<String>,
+    columns: u16,
+}
+
+impl Screen {
+    /// Replace the frame at the current terminal size (rows, columns).
+    /// Pass an empty vector to erase the frame before a diagnostic.
+    pub fn redraw(&mut self, lines: Vec<String>, (rows, columns): (u16, u16)) -> String {
+        let previous = if self.columns == columns {
+            self.lines.len()
+        } else {
+            self.lines
+                .iter()
+                .map(|line| crate::progress::rendered_height(line, columns.into()).max(1))
+                .sum()
+        };
+        let output = repaint(previous.min(rows.into()), &lines);
+        self.columns = columns;
+        self.lines = lines;
+        output
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+}
+
 /// The cursor starts on the first available line, and ends on the last live row.
 /// Never clear unrelated lines above this frame.
 pub fn repaint(previous: usize, lines: &[String]) -> String {

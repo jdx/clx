@@ -164,13 +164,31 @@ fn reader(stream: impl Into<OwnedFd>) -> io::Result<File> {
     Ok(file)
 }
 
-// Limit work per pass even if a background descendant keeps a pipe open.
-fn drain(file: &mut File, mut consume: impl FnMut(&[u8])) {
+// Bound work per tick so a noisy descendant cannot starve other streams.
+// On exit, read all bytes already queued, even in an enlarged pipe, without
+// waiting for inherited descriptors to close or following new writes forever.
+fn drain(file: &mut File, finished: bool, consume: impl FnMut(&[u8])) {
+    let mut limit = 32 * 8192;
+    if finished {
+        let mut queued: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int and the pipe is open.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut queued) } == 0 {
+            limit = queued.max(0) as usize;
+        }
+    }
+    drain_bytes(file, limit, consume);
+}
+
+fn drain_bytes(mut file: impl Read, mut remaining: usize, mut consume: impl FnMut(&[u8])) {
     let mut buf = [0; 8192];
-    for _ in 0..32 {
-        match file.read(&mut buf) {
+    while remaining > 0 {
+        let max = remaining.min(buf.len());
+        match file.read(&mut buf[..max]) {
             Ok(0) => break,
-            Ok(n) => consume(&buf[..n]),
+            Ok(n) => {
+                consume(&buf[..n]);
+                remaining -= n;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -179,7 +197,7 @@ fn drain(file: &mut File, mut consume: impl FnMut(&[u8])) {
 
 #[derive(Default)]
 struct Display {
-    previous: usize,
+    screen: render::Screen,
     animation: usize,
     partial: bool,
     printed: u64,
@@ -221,9 +239,13 @@ impl Display {
     }
 
     fn clear(&mut self) {
-        if self.previous > 0 {
-            let _ = write!(io::stderr(), "{}", render::repaint(self.previous, &[]));
-            self.previous = 0;
+        if !self.screen.is_empty() {
+            let _ = write!(
+                io::stderr(),
+                "{}",
+                self.screen
+                    .redraw(Vec::new(), console::Term::stderr().size())
+            );
         }
     }
     fn output(&mut self, stream: &mut impl Write, bytes: &[u8]) {
@@ -318,11 +340,14 @@ impl Display {
                 console::colors_enabled_stderr(),
             );
             self.animation = self.animation.wrapping_add(1);
-            let _ = write!(io::stderr(), "{}", render::repaint(self.previous, &rows));
-            self.previous = rows.len();
+            let _ = write!(
+                io::stderr(),
+                "{}",
+                self.screen.redraw(rows, (height, width))
+            );
             if finished {
                 let _ = writeln!(io::stderr());
-                self.previous = 0;
+                self.screen = render::Screen::default();
             }
             return;
         }
@@ -610,7 +635,7 @@ fn execute(
         } else {
             foreground.poll(&mut child, &mut display, cancellation.is_some())?
         };
-        drain(&mut pipe, |bytes| {
+        drain(&mut pipe, result.is_some(), |bytes| {
             session.feed(t, bytes, |event| {
                 if format != Format::Jsonl
                     && let Some(file) = log.as_mut()
@@ -623,10 +648,14 @@ fn execute(
             })
         });
         if let Some(out) = &mut stdout {
-            drain(out, |bytes| display.output(&mut io::stdout(), bytes));
+            drain(out, result.is_some(), |bytes| {
+                display.output(&mut io::stdout(), bytes)
+            });
         }
         if let Some(err) = &mut stderr {
-            drain(err, |bytes| display.output(&mut io::stderr(), bytes));
+            drain(err, result.is_some(), |bytes| {
+                display.output(&mut io::stderr(), bytes)
+            });
         }
         if let Some(status) = result {
             break status;
@@ -660,4 +689,16 @@ fn execute(
         );
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exit_drain_reads_the_whole_backlog_and_stops_at_the_snapshot() {
+        let backlog = 1024 * 1024 + 17;
+        let mut reader = std::io::repeat(42);
+        let mut read = 0;
+        super::drain_bytes(&mut reader, backlog, |bytes| read += bytes.len());
+        assert_eq!(read, backlog);
+    }
 }

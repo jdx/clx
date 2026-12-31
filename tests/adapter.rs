@@ -35,7 +35,12 @@ fn producer() {
         .activity("Verify")
         .progress_total(2)
         .start();
-    let child = parent.add(
+    let private = parent.add(
+        ProgressJobBuilder::new()
+            .prop("message", "private stage")
+            .build(),
+    );
+    let child = private.add(
         ProgressJobBuilder::new()
             .activity("Lint")
             .status(ProgressStatus::Hide)

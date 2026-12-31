@@ -222,7 +222,9 @@ impl Activity {
     // Announce labeled ancestors first. Locks are acquired only up the tree,
     // holding the parent until this start is written so a finish cannot race it.
     fn start(&self, job: &ProgressJob) -> io::Result<()> {
-        let parent = job.parent.upgrade();
+        // Private jobs are transparent in the public activity tree.
+        let parent = std::iter::successors(job.parent.upgrade(), |p| p.parent.upgrade())
+            .find(|p| p.activity.is_some());
         let mut parent_id = HOST.get().cloned();
         let mut guard = None;
         if let Some(parent) = &parent
