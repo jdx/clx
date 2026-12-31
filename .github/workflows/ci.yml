@@ -39,7 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
       - run: mise run ci
   msrv:
     runs-on: ubuntu-latest
@@ -51,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
       - run: mise x -- cargo msrv verify
 
   semver:
@@ -74,7 +74,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
           install_args: hk pkl arbitre
       # Online checks (known-vulnerable actions, impostor commits, stale refs) run
       # in CI only; locally: ARBITRE_ONLINE=1 hk check --all
