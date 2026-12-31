@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/jdx/clx/compare/v3.0.7...v4.0.0) - 2026-12-31
+
+### Before you upgrade
+
+- **Breaking:** Ship clx 4 with a shared terminal host and CLI ([#206](https://github.com/jdx/clx/pull/206))
+
 ## [3.0.7](https://github.com/jdx/clx/compare/v3.0.6...v3.0.7) - 2026-12-16
 
 ### Fixed
