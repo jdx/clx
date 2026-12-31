@@ -155,3 +155,18 @@ fn no_rex_sequences_in_captured_output() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!output.stderr.contains(&27));
 }
+
+#[test]
+fn compact_terminals_preserve_focus_and_wrap_diagnostics() {
+    let run = at("fleet", 72);
+    let lines = render::frame(&run, 72, 80, 3, false);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].contains(&run.focus().label), "{lines:?}");
+    let lines = render::frame(&at("check", 100), 100, 10, 24, false);
+    assert!(lines.concat().contains("src/lib.rs:42"), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| console::measure_text_width(line) < 10)
+    );
+}

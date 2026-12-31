@@ -316,3 +316,43 @@ fn jsonl_captures_real_exit_without_mixing_streams() {
     assert_eq!(end["activities"][0]["state"], "failed");
     assert_eq!(end["rejected"], 0);
 }
+
+#[test]
+fn cancellation_stops_a_worker_that_outlives_the_shell() {
+    let mut host = clx()
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            r#"
+            sh -c 'trap "" TERM; echo ready; sleep 4; echo survived' &
+            wait
+        "#,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(host.stdout.take().unwrap()).lines();
+    assert_eq!(output.next().unwrap().unwrap(), "ready");
+    // SAFETY: host is our unreaped child.
+    assert_eq!(unsafe { libc::kill(host.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(host.wait().unwrap().code(), Some(143));
+    assert!(output.next().is_none(), "worker survived cancellation");
+}
+
+#[test]
+fn oversized_nested_labels_do_not_block_execution() {
+    let link = std::env::temp_dir().join(format!("{}-{}", std::process::id(), "\"".repeat(220)));
+    std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+    let output = clx()
+        .args(["run", "--", env!("CARGO_BIN_EXE_clx"), "run", "--"])
+        .arg(&link)
+        .args(["-c", "echo \"$CLX_PARENT_ID\""])
+        .output()
+        .unwrap();
+    std::fs::remove_file(link).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"root\n");
+}

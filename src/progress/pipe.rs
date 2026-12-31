@@ -173,6 +173,7 @@ enum Phase {
     Ancestor,
     Started {
         count: Option<Sample>,
+        operation: usize,
     },
     Finished,
 }
@@ -261,6 +262,7 @@ impl Activity {
         let status = job.status.lock().unwrap().clone();
         let finishing = removed || !(status.is_active() || status == ProgressStatus::Pending);
         let id = job_id(job);
+        let operation = *job.operation_index.lock().unwrap();
         if matches!(*phase, Phase::New | Phase::Ancestor) {
             if !removed && matches!(status, ProgressStatus::Hide | ProgressStatus::Pending) {
                 return;
@@ -269,12 +271,29 @@ impl Activity {
                 *phase = Phase::Finished;
                 return;
             }
-            *phase = Phase::Started { count: None };
+            *phase = Phase::Started {
+                count: None,
+                operation,
+            };
         }
         let current = job.progress_current.lock().unwrap().unwrap_or(0);
-        let total = *job.progress_total.lock().unwrap();
-        if let Some(total) = total.filter(|&t| t > 0 && current <= t)
-            && let Phase::Started { count } = &mut *phase
+        let total = job
+            .progress_total
+            .lock()
+            .unwrap()
+            .filter(|&t| t > 0 && current <= t);
+        if let Phase::Started {
+            count,
+            operation: previous,
+        } = &mut *phase
+            && (*previous != operation || (total.is_none() && count.is_some()))
+        {
+            let _ = send(&Record::Reset { id: id.clone() });
+            *count = None;
+            *previous = operation;
+        }
+        if let Some(total) = total
+            && let Phase::Started { count, .. } = &mut *phase
             && count
                 .as_ref()
                 .is_none_or(|last| last.changed(current, total, finishing || message.is_some()))
@@ -290,12 +309,6 @@ impl Activity {
                 total,
                 at: Instant::now(),
             });
-        }
-        if total.is_none()
-            && let Phase::Started { count } = &mut *phase
-            && count.take().is_some()
-        {
-            let _ = send(&Record::Reset { id: id.clone() });
         }
         if let Some(message) = message {
             let _ = send(&Record::Message {

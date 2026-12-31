@@ -10,6 +10,7 @@ enum Action {
     Cancel,
     Resume,
     Wait,
+    Shell,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -21,30 +22,40 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
             pixel_height: 0,
         })
         .unwrap();
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_clx"));
+    let mut command = CommandBuilder::new(if action == Action::Shell {
+        "bash"
+    } else {
+        env!("CARGO_BIN_EXE_clx")
+    });
     command.env("TERM", "xterm-256color");
     command.env("CLX", env!("CARGO_BIN_EXE_clx"));
     command.env_remove("CLX_PROGRESS_FD");
-    command.args([
-        "run", "--format", "terminal", "--rex", "--", "sh", "-ec", script,
-    ]);
+    if action == Action::Shell {
+        command.args(["--norc", "-imc", script]);
+    } else {
+        command.args([
+            "run", "--format", "terminal", "--rex", "--", "sh", "-ec", script,
+        ]);
+    }
     let mut child = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let mut writer = pair.master.take_writer().unwrap();
     let reader = pair.master.try_clone_reader().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
-        let mut text = String::new();
-        for line in BufReader::new(reader).lines().map_while(Result::ok) {
-            if line.ends_with("worker-ready") {
+        let mut bytes = Vec::new();
+        let mut reader = BufReader::new(reader);
+        while let Ok(1..) = reader.read_until(b'\n', &mut bytes) {
+            if bytes.ends_with(b"worker-ready\r\n") || bytes.ends_with(b"worker-ready\n") {
                 let _ = tx.send(());
             }
-            text.push_str(&line);
-            text.push('\n');
         }
-        text
+        String::from_utf8(bytes).unwrap()
     });
     let deadline = Instant::now() + Duration::from_secs(8);
+    if action == Action::Shell {
+        writeln!(writer, "answer").unwrap();
+    }
     if action == Action::Cancel {
         writeln!(writer, "hello").unwrap();
         if rx.recv_timeout(Duration::from_secs(4)).is_err() {
@@ -120,10 +131,13 @@ fn partial_diagnostic_survives_the_final_frame() {
         Action::Wait,
     );
     assert_eq!(exit, 1);
-    let (_, result) = screen
-        .split_once("unterminated diagnostic\n")
-        .unwrap_or_else(|| panic!("{screen:?}"));
-    assert!(result.contains("exit 1"), "{screen:?}");
+    let mut parser = vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 0);
+    parser.process(screen.as_bytes());
+    let visible = parser.screen().contents();
+    assert!(
+        visible.contains("unterminated diagnostic") && visible.contains("exit 1"),
+        "{visible:?}"
+    );
 }
 
 #[test]
@@ -161,4 +175,31 @@ fn tostop_allows_live_output_and_metadata() {
             && screen.contains("state=done"),
         "{screen}"
     );
+}
+
+#[test]
+fn downstream_pager_can_read_the_terminal() {
+    let (exit, screen) = terminal(
+        r#"
+        "$CLX" run --format ci -- sh -c 'echo ready; sleep 0.5' |
+          (read ready; read line </dev/tty; echo "pager=$line")
+    "#,
+        Action::Shell,
+    );
+    assert_eq!(exit, 0, "{screen}");
+    assert!(screen.contains("pager=answer"), "{screen}");
+}
+
+#[test]
+fn background_reader_can_be_foregrounded() {
+    let (exit, screen) = terminal(
+        r#"
+        "$CLX" run -- sh -c 'read line; echo "worker=$line"' </dev/tty &
+        wait "$!"
+        fg
+    "#,
+        Action::Shell,
+    );
+    assert_eq!(exit, 0, "{screen}");
+    assert!(screen.contains("worker=answer"), "{screen}");
 }

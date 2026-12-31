@@ -205,12 +205,18 @@ set_output(ProgressOutput::Text);</code></pre>
 <p>Other languages need only an inherited pipe. This Python worker reports a two-step job under the current task. Run it with <code>clx run -- python3 worker.py</code>.</p>
 <pre data-lang="worker.py"><code>import json, os, time
 
+fd = os.getenv("CLX_PROGRESS_FD") if os.getenv("CLX_PROTOCOL_VERSION") == "1" else None
+
 def emit(event, **fields):
-    if os.getenv("CLX_PROTOCOL_VERSION") != "1":
+    global fd
+    if fd is None:
         return
     data = dict(event=event, id="docs", **fields)
     line = (json.dumps(data) + "\n").encode()
-    os.write(int(os.environ["CLX_PROGRESS_FD"]), line)
+    try:
+        os.write(int(fd), line)
+    except BrokenPipeError:
+        fd = None
 
 emit("start", parent=os.getenv("CLX_PARENT_ID"),
      label="Build docs", total=2)

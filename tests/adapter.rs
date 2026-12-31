@@ -44,7 +44,11 @@ fn producer() {
     child.set_status(ProgressStatus::Running);
     child.message("private message");
     child.prop("path", "private path");
-    child.start_operations(2);
+    child.start_operations(3);
+    child.activity_message("Checking cache");
+    child.next_operation();
+    child.progress_total(10);
+    child.progress_total(0);
     child.progress_total(10);
     child.progress_current(5);
     child.next_operation();
@@ -114,8 +118,8 @@ fn only_explicit_activity_data_leaves_the_child() {
                 counts.push(*done);
             }
         });
-        assert_eq!(counts, [0, 0, 5, 1, 2]);
-        assert!(events.contains(r#""event":"reset""#));
+        assert_eq!(counts, [0, 0, 0, 5, 1, 2]);
+        assert_eq!(events.matches(r#""event":"reset""#).count(), 3);
         let before_finish = events.split(r#"{"event":"finish""#).next().unwrap();
         let mut mid = Session::new("Midway".into());
         mid.feed(0, before_finish.as_bytes(), |_| {});

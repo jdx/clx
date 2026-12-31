@@ -4,13 +4,19 @@ import os
 import time
 
 
+fd = os.getenv("CLX_PROGRESS_FD") if os.getenv("CLX_PROTOCOL_VERSION") == "1" else None
+
 def emit(event, **fields):
-    if os.getenv("CLX_PROTOCOL_VERSION") != "1":
+    global fd
+    if fd is None:
         return
     record = {"event": event, "id": "python", **fields}
     line = (json.dumps(record) + "\n").encode()
     assert len(line) <= 512
-    os.write(int(os.environ["CLX_PROGRESS_FD"]), line)
+    try:
+        os.write(int(fd), line)
+    except BrokenPipeError:
+        fd = None
 
 
 emit("start", parent=os.getenv("CLX_PARENT_ID"), label="Python tests", total=24, unit="tests")

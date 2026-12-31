@@ -1,6 +1,7 @@
 use super::{Activity, Blocker, Run, State};
 use console::{measure_text_width as width, truncate_str};
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 fn time(t: u32) -> String {
     format!("{}:{:02}", t / 60, t % 60)
@@ -224,7 +225,12 @@ pub fn frame_at(
             if !line.is_empty() {
                 line.push(' ');
             }
-            line.push_str(&truncate_str(word, cols, "…"));
+            for cluster in word.graphemes(true) {
+                if !line.is_empty() && width(&line) + width(cluster) > cols {
+                    lines.push(std::mem::take(&mut line));
+                }
+                line.push_str(cluster);
+            }
         }
         if !line.is_empty() {
             lines.push(line);
@@ -250,7 +256,7 @@ pub fn frame_at(
         key
     });
     let show = if active.len() > cap {
-        cap.saturating_sub(1)
+        if cap == 1 { 1 } else { cap.saturating_sub(1) }
     } else {
         active.len()
     };
@@ -264,7 +270,7 @@ pub fn frame_at(
     for a in &active[..show] {
         out.push(row(run, a, t, tick, cols, color));
     }
-    if active.len() > show && cap > 0 {
+    if active.len() > show && cap > show {
         out.push(
             truncate_str(
                 &format!("  + {} more active", active.len() - show),

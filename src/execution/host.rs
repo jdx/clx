@@ -110,20 +110,28 @@ impl Host {
                 ));
             }
             let id = format!("clx.{}", std::process::id());
-            protocol::send(&Record::Start {
+            let started = protocol::send(&Record::Start {
                 id: id.clone(),
                 parent: Some(protocol::parent()),
                 label,
                 total: None,
                 unit: None,
-            })?;
-            let result = command.env("CLX_PARENT_ID", &id).status();
+            })
+            .is_ok();
+            // An oversized label must not prevent execution or orphan
+            // descendants under an ID the parent never received.
+            if started {
+                command.env("CLX_PARENT_ID", &id);
+            }
+            let result = command.status();
             let outcome = if result.as_ref().is_ok_and(ExitStatus::success) {
                 Outcome::Success
             } else {
                 Outcome::Failure
             };
-            let _ = protocol::send(&Record::Finish { id, outcome });
+            if started {
+                let _ = protocol::send(&Record::Finish { id, outcome });
+            }
             return match result {
                 Ok(status) => Ok(code(status)),
                 Err(error) => launch_error(error),
@@ -290,22 +298,33 @@ impl Display {
 // An attached PTY isn't necessarily our controlling terminal. Never
 // take it from another foreground job.
 struct Foreground {
-    owner: Option<libc::pid_t>,
+    supervisor: Option<libc::pid_t>,
+    transferred: bool,
     original_mask: Option<SigSet>,
 }
 
 impl Foreground {
     fn current() -> Self {
         // SAFETY: both calls take only integer arguments.
-        let owner = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
+        let foreground = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
+        let group = unsafe { libc::getpgrp() };
+        // A downstream pager shares our foreground group. Leave that
+        // group in charge unless the command itself requests terminal input.
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat initializes stat on success.
+        let pipeline = unsafe {
+            libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) == 0
+                && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO
+        };
         Self {
-            owner: (owner > 0 && owner == unsafe { libc::getpgrp() }).then_some(owner),
+            supervisor: (foreground > 0).then_some(group),
+            transferred: foreground == group && !pipeline,
             original_mask: None,
         }
     }
 
     fn enable_writes(&mut self) -> io::Result<()> {
-        if self.owner.is_some() {
+        if self.transferred && self.original_mask.is_none() {
             // Block only on the rendering thread, after spawn. The command
             // keeps its normal signal mask even when stty tostop is set.
             let mut mask = SigSet::empty();
@@ -321,7 +340,7 @@ impl Foreground {
         display: &mut Display,
         cancelling: bool,
     ) -> io::Result<Option<ExitStatus>> {
-        let Some(owner) = self.owner else {
+        let Some(owner) = self.supervisor else {
             return child.try_wait();
         };
         let pid = child.id() as libc::pid_t;
@@ -343,18 +362,26 @@ impl Foreground {
             return Ok(Some(ExitStatus::from_raw(status)));
         }
         if !cancelling {
-            display.clear();
-            set_foreground(owner)?;
-            // SAFETY: suspend this supervisor only. The invoking shell can
-            // now reclaim the terminal and later resume us via fg or bg.
-            unsafe {
-                libc::raise(libc::SIGSTOP);
+            // Keep watching after bg. A reader then stops on SIGTTIN,
+            // and the shell must see a stopped job before fg can resume it.
+            if self.transferred {
+                display.clear();
+                set_foreground(owner)?;
+                self.transferred = false;
+            }
+            // SAFETY: suspend only this supervisor. Never claim the terminal
+            // from a shell that resumed us in the background.
+            let requesting_input = libc::WSTOPSIG(status) == libc::SIGTTIN
+                && unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == owner;
+            if !requesting_input {
+                unsafe {
+                    libc::raise(libc::SIGSTOP);
+                }
             }
             if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == owner {
                 set_foreground(pid)?;
-            } else {
-                // The shell resumed the job in the background.
-                self.owner = None;
+                self.transferred = true;
+                self.enable_writes()?;
             }
         }
         // SAFETY: the stopped group still belongs to our child.
@@ -367,7 +394,9 @@ impl Foreground {
 
 impl Drop for Foreground {
     fn drop(&mut self) {
-        if let Some(group) = self.owner {
+        if self.transferred
+            && let Some(group) = self.supervisor
+        {
             let _ = set_foreground(group);
         }
         if let Some(mask) = self.original_mask.take() {
@@ -400,6 +429,28 @@ fn set_foreground(group: libc::pid_t) -> io::Result<()> {
     }
 }
 
+// Keep the leader unreaped while signalling its remaining workers.
+// On platforms without waitid, wait for the cancellation deadline instead.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+fn exited(pid: libc::pid_t) -> bool {
+    // SAFETY: waitid accepts a zeroed siginfo buffer. WNOHANG leaves
+    // si_pid zero while the child is still running.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as _,
+            &mut info,
+            libc::WNOHANG | libc::WNOWAIT | libc::WEXITED,
+        ) == 0
+            && info.si_pid() == pid
+    }
+}
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
+fn exited(_: libc::pid_t) -> bool {
+    false
+}
+
 fn execute(
     mut command: Command,
     label: String,
@@ -415,7 +466,7 @@ fn execute(
         .env("CLX_PROGRESS_FD", fd.to_string())
         .env("CLX_PARENT_ID", protocol::ROOT);
     let mut foreground = Foreground::current();
-    let transfer = foreground.owner.is_some();
+    let transfer = foreground.transferred;
     command.process_group(0);
     // Set inheritance only in the child. Never leak the pipe to other spawns.
     // SAFETY: fcntl is async-signal-safe; write stays alive through spawn.
@@ -459,9 +510,10 @@ fn execute(
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
         let sig = signals.pending().next().unwrap_or_default();
-        if sig != 0 || cancellation.is_some_and(|(_, deadline)| elapsed >= deadline) {
-            let target = child.id() as i32;
-            let force = cancellation.is_some();
+        let target = child.id() as i32;
+        let force = cancellation
+            .is_some_and(|(_, deadline)| sig != 0 || elapsed >= deadline || exited(target));
+        if sig != 0 || force {
             // SAFETY: target is the unreaped direct child or its own group.
             unsafe {
                 libc::kill(-target, if force { libc::SIGKILL } else { sig });
@@ -470,7 +522,11 @@ fn execute(
                 cancellation = Some((sig, elapsed + Duration::from_secs(2)));
             }
         }
-        let result = foreground.poll(&mut child, &mut display, cancellation.is_some())?;
+        let result = if cancellation.is_some() && !force {
+            None
+        } else {
+            foreground.poll(&mut child, &mut display, cancellation.is_some())?
+        };
         drain(&mut pipe, |bytes| {
             session.feed(t, bytes, |event| {
                 if format != Format::Jsonl
