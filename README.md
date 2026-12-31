@@ -2,6 +2,8 @@
 
 Components for building CLI applications in Rust with rich terminal output.
 
+[Documentation](https://clx.jdx.dev/) · [API reference](https://docs.rs/clx/)
+
 ## Features
 
 - **Progress Jobs** - Hierarchical progress indicators with spinners, status tracking, and nested child jobs
@@ -15,7 +17,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-clx = "1"
+clx = "3"
 ```
 
 ## Usage

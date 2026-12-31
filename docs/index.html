@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>clx · Terminal progress for Rust</title>
+<meta name="description" content="Build progress bars, spinners and nested jobs with clx. Try a terminal preview, run a Rust example, and choose what shows up in CI logs.">
+<meta name="theme-color" content="#121614">
+<link rel="canonical" href="https://clx.jdx.dev/">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+<script src="site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap">
+<a class="brand" href="#overview"><img src="mark.svg" alt="" width="30" height="30">clx</a>
+<a class="version" href="https://github.com/jdx/clx/releases/tag/v3.0.7">v3.0.7</a>
+<div class="tools">
+<a href="https://docs.rs/clx/3.0.7/clx/">API reference ↗</a>
+<a href="https://github.com/jdx/clx">GitHub ↗</a>
+<button id="theme" aria-label="Switch color theme" title="Switch color theme" hidden>◐</button>
+<button id="menu" aria-expanded="false" aria-controls="nav">Menu</button>
+</div>
+</div></header>
+<div class="wrap layout">
+<nav id="nav" aria-label="Documentation">
+<h2>Start here</h2>
+<a href="#overview" aria-current="location">Overview</a>
+<a href="#install">Installation</a>
+<a href="#first-job">Your first job</a>
+<h2>Guides</h2>
+<a href="#nested">Nested jobs</a>
+<a href="#templates">Templates</a>
+<a href="#stages">Multiple stages</a>
+<a href="#output">CI and agents</a>
+<a href="#diagnostics">Diagnostics</a>
+<h2>Development</h2>
+<a href="#preview">clx 4 <small>Preview</small></a>
+<a href="https://github.com/jdx/clx/tree/main/examples">Examples ↗</a>
+<a href="https://crates.io/crates/clx">crates.io ↗</a>
+</nav>
+<main id="main">
+<section id="overview">
+<div class="eyebrow">clx / Rust library</div>
+<h1>Terminal progress<br>for Rust<span>.</span></h1>
+<p class="lead">Show what your CLI is doing. Give parallel jobs their own rows, update them in place, and switch to plain text for CI.</p>
+<div class="actions"><a class="primary" href="#install">Get started <span>↓</span></a><a href="https://docs.rs/clx/3.0.7/clx/progress/">Browse the API ↗</a></div>
+<figure>
+<div class="toolbar">
+<div role="group" aria-label="Preview mode"><button aria-pressed="true" id="tty">Terminal</button><button aria-pressed="false" id="ci">CI log</button></div>
+<button id="play">Play</button>
+</div>
+<div class="terminal" role="img" aria-label="Illustration of three concurrent jobs building a documentation site">
+<div class="prompt"><b>❯</b> cargo run --quiet</div>
+<div id="screen"><div>✓ Parse Markdown</div><div>◜ Render pages</div><div>◜ Index search</div></div>
+</div>
+<figcaption>Simulated build · Switch views to compare the same work.</figcaption>
+</figure>
+</section>
+<section id="install">
+<h2>Installation</h2>
+<p>Add clx to a Rust project using Rust 1.88 or later.</p>
+<pre data-lang="Shell"><code>cargo add clx@3</code></pre>
+<p>Or add the dependency directly to <code>Cargo.toml</code>.</p>
+<pre data-lang="Cargo.toml"><code>[dependencies]
+clx = "3"</code></pre>
+</section>
+<section id="first-job">
+<h2>Your first job</h2>
+<p>Put this in <code>src/main.rs</code> and run <code>cargo run</code>. The delay stands in for processing each file. Replace it with your own work, then increment the count after each successful step.</p>
+<pre data-lang="src/main.rs"><code>use clx::progress::{self, ProgressJobBuilder, ProgressStatus};
+use std::{thread, time::Duration};
+
+fn main() {
+    let job = ProgressJobBuilder::new()
+        .body("{{ spinner() }} {{ message }} {{ progress_bar(width=16) }} {{ cur }}/{{ total }}")
+        .body_text(Some("{{ message }} {{ cur }}/{{ total }}"))
+        .prop("message", "Indexing")
+        .progress_total(12)
+        .progress_current(0)
+        .start();
+
+    for _ in 0..12 {
+        thread::sleep(Duration::from_millis(150));
+        job.increment(1);
+    }
+
+    job.set_status(ProgressStatus::Done);
+    progress::stop();
+}</code></pre>
+<p><code>start()</code> registers a top-level job and returns a shared handle. Mark the job <code>Done</code>, <code>Warn</code> or <code>Failed</code> when its work ends. Call <code>progress::stop()</code> once all jobs have finished to draw the final frame and release the display.</p>
+</section>
+<section id="nested">
+<h2>Nested jobs</h2>
+<p>Group related tasks under a parent. Use <code>build()</code> for each child and attach it with <code>add()</code>. Each worker can own a handle to its row.</p>
+<pre data-lang="Rust"><code>use clx::progress::{self, ProgressJobBuilder, ProgressJobDoneBehavior, ProgressStatus};
+
+fn main() {
+    let build = ProgressJobBuilder::new()
+        .prop("message", "Build docs")
+        .on_done(ProgressJobDoneBehavior::Collapse)
+        .start();
+
+    let pages = build.add(
+        ProgressJobBuilder::new()
+            .prop("message", "Render pages")
+            .build(),
+    );
+    pages.println("Using cached assets");
+    pages.set_status(ProgressStatus::Done);
+    build.set_status(ProgressStatus::Done);
+    progress::stop();
+}</code></pre>
+<p>Use <code>job.println()</code> for a line that should stay in scrollback while progress updates. Choose what remains on screen with <a href="https://docs.rs/clx/3.0.7/clx/progress/enum.ProgressJobDoneBehavior.html">ProgressJobDoneBehavior</a>.</p>
+<dl>
+<dt>Keep</dt><dd>Leave the job and its children visible. This is the default.</dd>
+<dt>Collapse</dt><dd>Keep the parent and hide the finished group’s children.</dd>
+<dt>Hide</dt><dd>Remove the job from the display when it finishes.</dd>
+</dl>
+</section>
+<section id="templates">
+<h2>Templates</h2>
+<p>Pass a Tera template to <code>body()</code>. Set custom fields with <code>prop()</code>. For example, a download row can show the file name, transferred bytes and estimated time remaining.</p>
+<pre data-lang="Template"><code>{{ spinner() }} {{ name | flex }} {{ bytes() }} {{ eta() }}</code></pre>
+<dl>
+<dt>spinner()</dt><dd>Animate a running job and show its final status.</dd>
+<dt>progress_bar(flex=true)</dt><dd>Fill the available space. Use <code>width=16</code> for a fixed width.</dd>
+<dt>elapsed()</dt><dd>Show time since the job started.</dd>
+<dt>bytes()</dt><dd>Format byte counts using readable units.</dd>
+<dt>rate() · eta()</dt><dd>Show throughput and estimated time left.</dd>
+</dl>
+<p>Use <code>flex</code> to shorten long text or <code>flex_fill</code> to pad it. Style a field with a filter such as <code>{{ message | cyan }}</code>.</p>
+</section>
+<section id="stages">
+<h2>Multiple stages</h2>
+<p>A download counts bytes. Extraction counts files. Start a new operation to change units while the terminal’s overall progress indicator advances through the stages.</p>
+<pre data-lang="Rust"><code>use clx::progress::{self, ProgressJobBuilder, ProgressStatus};
+
+fn main() {
+    let job = ProgressJobBuilder::new()
+        .body("{{ message }} {{ progress_bar(width=16) }}")
+        .prop("message", "Download")
+        .start();
+    job.start_operations(2);
+    job.progress_total(1024);
+    job.progress_current(1024);
+
+    job.next_operation();
+    job.message("Extract");
+    job.progress_total(3);
+    job.progress_current(3);
+    job.set_status(ProgressStatus::Done);
+    progress::stop();
+}</code></pre>
+<p>On supported terminals, clx can also report progress through OSC 9;4. Call <code>clx::osc::configure(false)</code> before starting jobs to disable this integration.</p>
+</section>
+<section id="output">
+<h2>CI and agents</h2>
+<p>Keep stdout available for command results. When a log collector or coding agent captures the terminal, choose text output before starting jobs. Some collectors allocate a pseudo-terminal, so a TTY check alone can miss them.</p>
+<pre data-lang="Rust"><code>use clx::progress::{set_output, ProgressOutput};
+
+set_output(ProgressOutput::Text);</code></pre>
+<p>Give a job a separate <code>body_text()</code> template to leave out animations. Text mode skips consecutive identical lines for each job. For high-frequency updates, report milestones to keep the log short.</p>
+<dl>
+<dt>CLX_TEXT_MODE=1</dt><dd>Force text output unless the application selected quiet mode.</dd>
+<dt>CLX_NO_PROGRESS=1</dt><dd>Disable progress display for the command.</dd>
+</dl>
+<p>Try the first example again with plain output.</p>
+<pre data-lang="Shell"><code>CLX_TEXT_MODE=1 cargo run --quiet</code></pre>
+</section>
+<section id="diagnostics">
+<h2>Diagnostics</h2>
+<p>To investigate a redraw, record frames as JSON Lines. Each record includes rendered text and job state. The file is appended to on each run.</p>
+<pre data-lang="Shell"><code>CLX_TRACE_LOG=frames.jsonl cargo run --quiet</code></pre>
+<p>Set <code>CLX_TRACE_RAW=1</code> to keep ANSI escapes. Traces can contain filenames, messages and other job data. Review them before sharing.</p>
+</section>
+<section id="preview"><div class="eyebrow">Unreleased · Design preview</div>
+<h2>clx 4</h2>
+<p>What if a shell script, a Python test runner and a Rust build could share one progress display? The clx 4 prototype explores a dedicated pipe for progress events. A parent command draws the rows while child processes keep their regular output streams.</p>
+<p>The proposed CLX/1 protocol uses one JSON object per line. This example shows a worker reporting a two-step job.</p>
+<pre data-lang="Draft JSONL"><code>{"event":"start","id":"docs","label":"Build docs","total":2}
+{"event":"advance","id":"docs"}
+{"event":"advance","id":"docs"}
+{"event":"finish","id":"docs","outcome":"success"}</code></pre>
+<p>The protocol and command names may change. The published 3.x crate provides the Rust API described above.</p></section>
+<footer><a href="https://jdx.dev/">Built by @jdx</a><a href="https://github.com/jdx/clx/issues">Report an issue ↗</a></footer>
+</main></div>
+</body></html>
