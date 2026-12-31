@@ -7,8 +7,10 @@ run shell, Python, JavaScript and Rust workers under the same CLI.
 
 ## Try the CLI
 
+From this checkout, run the following commands.
+
 ```sh
-cargo install clx --locked
+cargo install --path . --locked
 clx demo fleet
 ```
 
@@ -43,7 +45,8 @@ installing a library, or [migrating to v4](v4.md) to upgrade from clx 3.
 
 ## Installation
 
-Add to your `Cargo.toml`:
+After the v4 release, install the binary with `cargo install clx --version 4 --locked`
+or add the library to your `Cargo.toml`.
 
 ```toml
 [dependencies]

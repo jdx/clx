@@ -7,18 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.0.0](https://github.com/jdx/clx/compare/v3.0.7...v4.0.0)
-
-### Added
-
-- Run a Unix process tree under one display with `clx run` or the Rust `Host` API.
-- Report nested jobs over CLX/1 from Rust, shell scripts and other languages.
-- Select live, CI, agent and JSONL views, with optional Rex status and private event recording.
-
-### Changed
-
-- Use four matching corner frames for the `arc` spinner. See the [migration guide](v4.md).
-
 ## [3.0.7](https://github.com/jdx/clx/compare/v3.0.6...v3.0.7) - 2026-12-16
 
 ### Fixed

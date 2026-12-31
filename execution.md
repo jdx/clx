@@ -4,7 +4,8 @@ Run independent programs under one live display with `clx run`, or replay
 a deterministic simulation with `clx demo`. The live host executes the
 command you supply. The demos only replay synthetic events.
 
-Install the binary with `cargo install clx --locked`. The Rust library and
+Install from this checkout with `cargo install --path . --locked`.
+The Rust library and
 binary ship in the same crate and require Rust 1.88 or newer. The live
 pipe works on Unix. The demos also run on Windows.
 
@@ -59,7 +60,7 @@ so export `CLX_PARENT_ID=build` for children or use `--parent build` on start.
 
 ## Connect a Rust CLI
 
-Add `clx = "4"` to your dependencies. On Unix call
+Use a path dependency on this checkout or add `clx = "4"` after release. On Unix call
 `clx::progress::pipe::attach()` before starting any jobs. It returns false
 without a compatible host, so the same binary can run on its own.
 
