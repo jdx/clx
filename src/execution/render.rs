@@ -105,9 +105,14 @@ fn snapshot_data(run: &Run, t: u32, simulated: bool) -> Value {
     } else {
         "clx.run.v1"
     };
+    let requires_human = !matches!(run.root().state, State::Done | State::Failed)
+        && run
+            .activities
+            .values()
+            .any(|activity| matches!(activity.state, State::Blocked { .. }));
     let mut data = json!({"schema":schema,"simulated":simulated,"seq":run.sequence,
         "elapsed_s":t,"run":run.root(),"focus_id":focus.id,
-        "requires_human":matches!(focus.state,State::Blocked{..}),
+        "requires_human":requires_human,
         "activities":run.activities.values().filter(|a|a.parent.is_some() && (!simulated || a.state!=State::Done)).collect::<Vec<_>>()});
     if let State::Waiting { on } = focus.state {
         data["unchanged_s"] = json!(t - run.activities[&on].changed_at);

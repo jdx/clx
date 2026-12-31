@@ -234,11 +234,13 @@ impl Display {
     }
     fn snapshot(&mut self, session: &Session, t: u32, exit: Option<u8>, log: &mut Option<File>) {
         let run = &session.run;
-        if self.printed == run.sequence && exit.is_none() {
+        let revision = run.sequence + session.rejected;
+        if self.printed == revision && exit.is_none() {
             return;
         }
-        self.printed = run.sequence;
+        self.printed = revision;
         let mut data = render::live_snapshot(run, t);
+        data["seq"] = serde_json::json!(revision);
         data["exit_code"] = serde_json::json!(exit);
         data["rejected"] = serde_json::json!(session.rejected);
         if let Some(file) = log
@@ -246,6 +248,51 @@ impl Display {
         {
             *log = None;
             let _ = writeln!(io::stderr(), "clx: unable to continue recording snapshots");
+        }
+    }
+
+    fn finish(
+        &mut self,
+        session: &mut Session,
+        format: Format,
+        t: u32,
+        exit: u8,
+        cancelled: bool,
+        log: &mut Option<File>,
+    ) {
+        if session.run.sequence > 1 || format == Format::Jsonl {
+            let completed = session
+                .run
+                .activities
+                .values()
+                .filter(|a| a.state == State::Done)
+                .count();
+            let total = session.run.activities.len() - 1;
+            let detail = if cancelled {
+                format!("cancelled ({exit})")
+            } else if exit != 0 {
+                format!("exit {exit}")
+            } else {
+                format!("{completed}/{total} activities completed")
+            };
+            session.run.apply(
+                t,
+                Event::Update {
+                    id: 1,
+                    state: if exit == 0 {
+                        State::Done
+                    } else {
+                        State::Failed
+                    },
+                    detail,
+                    count: None,
+                },
+            );
+            if format == Format::Jsonl {
+                self.snapshot(session, t, Some(exit), log);
+            } else {
+                self.draw(session, format, t, true);
+            }
         }
     }
 
@@ -340,9 +387,6 @@ impl Foreground {
         display: &mut Display,
         cancelling: bool,
     ) -> io::Result<Option<ExitStatus>> {
-        let Some(owner) = self.supervisor else {
-            return child.try_wait();
-        };
         let pid = child.id() as libc::pid_t;
         let mut status = 0;
         // SAFETY: pid is our unreaped child. waitpid writes one int.
@@ -362,23 +406,30 @@ impl Foreground {
             return Ok(Some(ExitStatus::from_raw(status)));
         }
         if !cancelling {
-            // Keep watching after bg. A reader then stops on SIGTTIN,
-            // and the shell must see a stopped job before fg can resume it.
-            if self.transferred {
+            let wants_input = libc::WSTOPSIG(status) == libc::SIGTTIN;
+            let restore = self.transferred || wants_input;
+            if self.transferred
+                && let Some(owner) = self.supervisor
+            {
                 display.clear();
                 set_foreground(owner)?;
                 self.transferred = false;
             }
-            // SAFETY: suspend only this supervisor. Never claim the terminal
-            // from a shell that resumed us in the background.
-            let requesting_input = libc::WSTOPSIG(status) == libc::SIGTTIN
-                && unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == owner;
-            if !requesting_input {
+            let owns_terminal = || {
+                self.supervisor.is_some_and(|owner| {
+                    // SAFETY: tcgetpgrp reads the current foreground group.
+                    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == owner }
+                })
+            };
+            // A background reader reports SIGTTIN to the shell. A pipeline
+            // which already owns the terminal can pass input directly.
+            if !(wants_input && owns_terminal()) {
+                // SAFETY: suspend only this supervisor until fg or bg.
                 unsafe {
                     libc::raise(libc::SIGSTOP);
                 }
             }
-            if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == owner {
+            if restore && owns_terminal() {
                 set_foreground(pid)?;
                 self.transferred = true;
                 self.enable_writes()?;
@@ -488,29 +539,54 @@ fn execute(
             command.stdout(Stdio::piped());
         }
     }
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])?;
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return launch_error(error),
-    };
-    drop(write);
-    foreground.enable_writes()?;
-    let mut stdout = child.stdout.take().map(reader).transpose()?;
-    let mut stderr = child.stderr.take().map(reader).transpose()?;
+    let mut signals = signal_hook::iterator::Signals::new([
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGTSTP,
+    ])?;
     let mut session = Session::new(label);
     let mut display = Display {
         rex,
         ..Display::default()
     };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            drop(foreground);
+            let exit = launch_error(error)?;
+            display.finish(&mut session, format, 0, exit, false, &mut log);
+            return Ok(exit);
+        }
+    };
+    drop(write);
+    foreground.enable_writes()?;
+    let mut stdout = child.stdout.take().map(reader).transpose()?;
+    let mut stderr = child.stderr.take().map(reader).transpose()?;
     let start = Instant::now();
     let mut next = Duration::from_millis(150);
     let mut cancellation = None;
     let status = loop {
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
-        let sig = signals.pending().next().unwrap_or_default();
         let target = child.id() as i32;
+        let mut sig = 0;
+        let mut suspend = false;
+        for pending in signals.pending() {
+            if pending == libc::SIGTSTP {
+                suspend = true;
+            } else {
+                sig = pending;
+            }
+        }
+        if suspend && sig == 0 && cancellation.is_none() {
+            // Ctrl-Z goes to the host when the shell owns the pipeline.
+            // Stop workers first. poll() mirrors that stop to the shell
+            // and continues the entire group when the host is resumed.
+            unsafe {
+                libc::kill(-target, libc::SIGSTOP);
+            }
+        }
         let force = cancellation
             .is_some_and(|(_, deadline)| sig != 0 || elapsed >= deadline || exited(target));
         if sig != 0 || force {
@@ -561,40 +637,14 @@ fn execute(
     drop(foreground);
     let exit = cancellation.map_or_else(|| code(status), |(sig, _)| 128 + sig as u8);
     let t = start.elapsed().as_secs() as u32;
-    if session.run.sequence > 1 || format == Format::Jsonl {
-        let completed = session
-            .run
-            .activities
-            .values()
-            .filter(|a| a.state == State::Done)
-            .count();
-        let total = session.run.activities.len() - 1;
-        let detail = if cancellation.is_some() {
-            format!("cancelled ({exit})")
-        } else if exit != 0 {
-            format!("exit {exit}")
-        } else {
-            format!("{completed}/{total} activities completed")
-        };
-        session.run.apply(
-            t,
-            Event::Update {
-                id: 1,
-                state: if exit == 0 {
-                    State::Done
-                } else {
-                    State::Failed
-                },
-                detail,
-                count: None,
-            },
-        );
-        if format == Format::Jsonl {
-            display.snapshot(&session, t, Some(exit), &mut log);
-        } else {
-            display.draw(&session, format, t, true);
-        }
-    }
+    display.finish(
+        &mut session,
+        format,
+        t,
+        exit,
+        cancellation.is_some(),
+        &mut log,
+    );
     if session.rejected > 0 {
         let _ = writeln!(
             io::stderr(),

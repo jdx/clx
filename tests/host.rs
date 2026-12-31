@@ -356,3 +356,118 @@ fn oversized_nested_labels_do_not_block_execution() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"root\n");
 }
+
+#[test]
+fn launch_errors_have_a_final_snapshot() {
+    for (program, code) in [("/clx-missing-command", 127), ("/", 126)] {
+        let path =
+            std::env::temp_dir().join(format!("clx-launch-{}-{code}.jsonl", std::process::id()));
+        let out = clx()
+            .args(["run", "--format", "jsonl", "--events"])
+            .arg(&path)
+            .args(["--", program])
+            .output()
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let snapshot: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert_eq!(snapshot["exit_code"], code);
+        assert_eq!(snapshot["run"]["state"], "failed");
+    }
+}
+
+#[test]
+fn live_snapshots_cover_rejections_and_blocked_siblings() {
+    let path = std::env::temp_dir().join(format!("clx-states-{}.jsonl", std::process::id()));
+    let out = clx()
+        .args(["run", "--format", "jsonl", "--events"])
+        .arg(&path)
+        .args([
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            "$CLX" start --id one First
+            "$CLX" start --id two Second
+            "$CLX" finish one failure
+            "$CLX" blocked two permission
+            sleep 0.5
+            "$CLX" finish unknown
+            sleep 0.5
+            exit 1
+        "#,
+        ])
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let snapshots: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for rejected in [0, 1] {
+        assert!(
+            snapshots.iter().any(|s| s["rejected"] == rejected
+                && s["requires_human"] == true
+                && s["focus_id"] == 2
+                && s["exit_code"].is_null()),
+            "{text}"
+        );
+    }
+    assert!(
+        snapshots
+            .windows(2)
+            .all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64())
+    );
+    assert_eq!(snapshots.last().unwrap()["requires_human"], false);
+}
+
+#[test]
+fn suspending_a_pipeline_stops_its_worker_until_resume() {
+    use std::io::Write;
+    let mut host = clx()
+        .args([
+            "run",
+            "--format",
+            "ci",
+            "--",
+            "sh",
+            "-ec",
+            "echo ready; read line; echo \"$line\"",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(host.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let pid = host.id() as i32;
+    // SAFETY: the host is this test's unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTSTP) }, 0);
+    let start = Instant::now();
+    let mut status = 0;
+    loop {
+        // SAFETY: status is a writable int, pid is the host we spawned.
+        let ret = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+        if ret == pid {
+            assert!(libc::WIFSTOPPED(status));
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(4) {
+            let _ = host.kill();
+            panic!("host never stopped");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(lines.next().unwrap().unwrap()).unwrap());
+    writeln!(host.stdin.take().unwrap(), "resumed").unwrap();
+    let early = rx.recv_timeout(Duration::from_millis(250));
+    // SAFETY: resume our stopped child before checking the result.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    assert!(early.is_err(), "worker continued while stopped");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), "resumed");
+    assert!(host.wait().unwrap().success());
+}

@@ -97,7 +97,9 @@ The host forwards interrupts, hangups and termination, returning 128 plus
 the signal number for cancellation. The host forwards signals to the command's process
 group, including workers in that group. When the host owns a controlling
 terminal it transfers foreground access before exec and takes it back at
-exit. Workers that detach into a separate process group are outside its scope. A missing executable returns 127 and permission denied 126.
+exit. In a pipeline, the host leaves terminal access with the pipeline
+until the command needs input. Suspending the host suspends the worker
+group until the job resumes. Workers that detach into a separate process group are outside its scope. A missing executable returns 127 and permission denied 126.
 
 ## Event files
 
@@ -119,8 +121,10 @@ Use `clx run --format jsonl --events FILE -- COMMAND` for state snapshots.
 Each line carries schema `clx.run.v1`, a monotonically increasing `seq`,
 `elapsed_s`, `run`, `activities`, `focus_id`, `requires_human`, `rejected` and
 `exit_code`. Snapshot IDs are local integers. The raw pipe uses string IDs.
-The host samples changed state at display cadence. The final snapshot
-includes the shell exit code. Previous snapshots have `exit_code: null`.
+The host samples changed state at display cadence. While the run is live,
+`requires_human` reports any blocked activity, even when a failure has
+focus. The final snapshot clears that flag and includes the shell exit
+code, including 126 or 127 when a command could not launch. Previous snapshots have `exit_code: null`.
 An activity still running at that point did not report completion.
 Neither file includes command output. Applications must keep secrets out
 of labels, messages and units.
