@@ -330,7 +330,7 @@ mod flex;
 mod format;
 mod job;
 mod output;
-#[cfg(all(unix, feature = "experimental-pipe"))]
+#[cfg(unix)]
 pub mod pipe;
 mod render;
 mod spinners;

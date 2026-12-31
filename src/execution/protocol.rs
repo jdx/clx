@@ -1,6 +1,6 @@
 //! CLX/1. The wire IDs are scoped to a run; the renderer uses compact local IDs.
-use crate::{Count, Event, Run, State};
-pub use clx::progress::pipe::*;
+use super::{Count, Event, Run, State};
+pub use crate::progress::pipe::*;
 use std::collections::HashMap;
 
 pub struct Session {
@@ -51,7 +51,11 @@ impl Session {
 
     fn active(&self, key: &str) -> Option<u32> {
         let id = *self.ids.get(key)?;
-        (self.run.activities.get(&id)?.state == State::Running).then_some(id)
+        (!matches!(
+            self.run.activities.get(&id)?.state,
+            State::Done | State::Failed
+        ))
+        .then_some(id)
     }
 
     fn apply(&mut self, t: u32, record: &Record) -> Option<()> {
@@ -103,7 +107,10 @@ impl Session {
         }
         let key = match record {
             Start { .. } => unreachable!(),
-            Reset { id }
+            Waiting { id, .. }
+            | Blocked { id, .. }
+            | Resume { id }
+            | Reset { id }
             | Progress { id, .. }
             | Advance { id, .. }
             | Message { id, .. }
@@ -130,6 +137,15 @@ impl Session {
                         .unwrap_or_default(),
                 });
             }
+            Waiting { on, .. } => {
+                let dependency = self.active(on)?;
+                if dependency == id || dependency == 1 {
+                    return None;
+                }
+                state = State::Waiting { on: dependency };
+            }
+            Blocked { kind, .. } => state = State::Blocked { kind: *kind },
+            Resume { .. } => state = State::Running,
             Reset { .. } => {
                 count = None;
                 detail.clear();

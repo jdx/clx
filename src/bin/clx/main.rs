@@ -1,6 +1,6 @@
 #[cfg(unix)]
 mod commands;
-use clx_prototype::{Run, State, demo, render};
+use clx::execution::{Run, State, demo, render};
 use std::{
     env,
     io::{self, IsTerminal, Write},
@@ -9,33 +9,67 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "clx run [--format terminal|ci|agent] [--events FILE] -- COMMAND [ARGS...]
-clx start --id ID [--parent ID] [--total N] [--unit UNIT] LABEL
-clx advance ID [BY] | progress ID DONE TOTAL | message ID TEXT
-clx finish ID [success|failure]
+const HELP: &str = "clx — one progress display for a process tree
 
-Unix hosts and helpers use the inherited CLX/1 pipe. Helpers are silent without a host.
+Usage
+  clx run [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
+  clx demo <fleet|install|build|check> [--at SECONDS] [--speed FACTOR] [--format MODE] [--rex]
 
-clx demo <fleet|install|build|check> [options]
+Report progress from a child
+  clx start --id ID [--parent ID] [--total N] [--unit UNIT] LABEL
+  clx advance ID [BY]
+  clx progress ID DONE TOTAL
+  clx message ID TEXT
+  clx waiting ID DEPENDENCY
+  clx blocked ID auth|permission|question
+  clx resume ID
+  clx reset ID
+  clx finish ID [success|failure]
 
-Replay a synthetic run. No commands execute and no prompts read input.
+Options
+  --format MODE  auto (default), terminal, ci, agent or jsonl
+  --events FILE  Save worker records to a new file, or snapshots in jsonl mode
+  --rex          Send OSC 7501 status on a live terminal
+  --at SECONDS   Inspect one instant of a demo without waiting
+  --speed FACTOR Replay a demo at 1 to 1000 times normal speed
+  -V, --version  Print the installed version
+  -h, --help     Show this help
 
-  --format auto|terminal|ci|agent|jsonl   Default auto
-  --at SECONDS    Show a single snapshot at simulated time
-  --speed FACTOR  Simulated seconds per second (default 10 in a TTY)
-  --rex           Send simulated OSC 7501 status to an interactive terminal
-  --help          Print this help
-
-Human views use stderr. JSONL snapshots use stdout. The check fixture exits 1.";
+Run and helpers use the Unix CLX/1 pipe. Standalone helpers are silent.
+Progress goes to stderr. Live jsonl requires --events FILE so stdout stays
+available to the command. Demos use synthetic data and emit JSONL on stdout.
+The check demo intentionally exits 1.";
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-use clx_prototype::{Format, auto};
+use clx::execution::Format;
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
 fn run() -> io::Result<u8> {
+    let mut argv = env::args_os().skip(1);
+    let cmd = argv.next();
+    if matches!(
+        cmd.as_deref().and_then(|s| s.to_str()),
+        Some("-V" | "--version")
+    ) {
+        println!("clx {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+    if cmd.is_none()
+        || matches!(
+            cmd.as_deref().and_then(|s| s.to_str()),
+            Some("-h" | "--help" | "help")
+        )
+        || matches!(
+            argv.next().as_deref().and_then(|s| s.to_str()),
+            Some("-h" | "--help")
+        )
+    {
+        println!("{HELP}");
+        return Ok(0);
+    }
     #[cfg(unix)]
     match env::args_os()
         .nth(1)
@@ -43,13 +77,31 @@ fn run() -> io::Result<u8> {
         .and_then(std::ffi::OsStr::to_str)
     {
         Some("run") => return commands::run(env::args_os().skip(2).collect()),
-        Some("start" | "progress" | "advance" | "message" | "finish") => {
-            return commands::helper(env::args().skip(1).collect());
+        Some(
+            "start" | "progress" | "advance" | "message" | "finish" | "waiting" | "blocked"
+            | "reset" | "resume",
+        ) => {
+            return commands::helper(
+                env::args_os()
+                    .skip(1)
+                    .map(|arg| {
+                        arg.into_string()
+                            .map_err(|_| invalid("expected UTF-8 arguments"))
+                    })
+                    .collect::<io::Result<_>>()?,
+            );
         }
         _ => {}
     }
-    let mut args = env::args().skip(1).peekable();
-    if args.peek().is_none() || env::args().skip(1).any(|s| s == "--help" || s == "-h") {
+    #[cfg(not(unix))]
+    if cmd.as_deref() != Some(std::ffi::OsStr::new("demo")) {
+        return Err(invalid("live commands require a Unix progress pipe"));
+    }
+    let mut args = env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .peekable();
+    if env::args_os().skip(1).any(|s| s == "--help" || s == "-h") {
         println!("{HELP}");
         return Ok(0);
     }
@@ -60,7 +112,7 @@ fn run() -> io::Result<u8> {
     let trace = demo::scenario(&name).ok_or_else(|| invalid("unknown scenario"))?;
     let end = trace.0.last().unwrap().0;
     let tty = io::stderr().is_terminal() && env::var("TERM").as_deref() != Ok("dumb");
-    let default = auto(tty, mise_agent_env::is_agent(), is_ci::cached());
+    let default = Format::detect();
     let mut format = default;
     let mut at = None;
     let mut speed = None;
@@ -209,8 +261,8 @@ fn main() -> ExitCode {
 
 #[test]
 fn pty_is_not_evidence_of_a_person() {
-    assert_eq!(auto(true, true, false), Format::Agent);
-    assert_eq!(auto(true, false, true), Format::Ci);
-    assert_eq!(auto(false, false, false), Format::Ci);
-    assert_eq!(auto(true, false, false), Format::Terminal);
+    assert_eq!(Format::select(true, true, false), Format::Agent);
+    assert_eq!(Format::select(true, false, true), Format::Ci);
+    assert_eq!(Format::select(false, false, false), Format::Ci);
+    assert_eq!(Format::select(true, false, false), Format::Terminal);
 }

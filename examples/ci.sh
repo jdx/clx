@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the prototype and the Rust example first (see README).
+# Build clx and the Rust example first (see README).
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$PWD/../target/debug:$PATH"

@@ -60,7 +60,7 @@ pub fn output() -> ProgressOutput {
         return ProgressOutput::Quiet;
     }
     // Environment variable takes precedence over UI/Text
-    #[cfg(all(unix, feature = "experimental-pipe"))]
+    #[cfg(unix)]
     if super::pipe::attached() {
         return ProgressOutput::Text;
     }

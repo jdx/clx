@@ -1,4 +1,4 @@
-use crate::{Activity, Blocker, Run, State};
+use super::{Activity, Blocker, Run, State};
 use console::{measure_text_width as width, truncate_str};
 use serde_json::{Value, json};
 
@@ -39,6 +39,9 @@ fn summary(a: &Activity) -> String {
 fn status(run: &Run, t: u32) -> String {
     let a = run.focus();
     let mut line = format!("{}  {}", a.label, summary(a)).trim_end().to_owned();
+    if let State::Blocked { kind } = a.state {
+        line.push_str(&format!(" · needs {kind:?}").to_lowercase());
+    }
     if let State::Waiting { on } = a.state {
         let dependency = &run.activities[&on];
         line.push_str(&format!(
@@ -84,12 +87,27 @@ pub fn plain(run: &Run, t: u32) -> String {
     format!("{}  {tag:<7}  {}", time(t), status(run, t))
 }
 
+/// Snapshot for a simulated timeline.
 pub fn snapshot(run: &Run, t: u32) -> Value {
+    snapshot_data(run, t, true)
+}
+
+/// Versioned, machine-readable state of a live command.
+pub fn live_snapshot(run: &Run, t: u32) -> Value {
+    snapshot_data(run, t, false)
+}
+
+fn snapshot_data(run: &Run, t: u32, simulated: bool) -> Value {
     let focus = run.focus();
-    let mut data = json!({"schema":"clx.demo.v1","simulated":true,"seq":run.sequence,
+    let schema = if simulated {
+        "clx.demo.v1"
+    } else {
+        "clx.run.v1"
+    };
+    let mut data = json!({"schema":schema,"simulated":simulated,"seq":run.sequence,
         "elapsed_s":t,"run":run.root(),"focus_id":focus.id,
         "requires_human":matches!(focus.state,State::Blocked{..}),
-        "activities":run.activities.values().filter(|a|a.parent.is_some() && a.state!=State::Done).collect::<Vec<_>>()});
+        "activities":run.activities.values().filter(|a|a.parent.is_some() && (!simulated || a.state!=State::Done)).collect::<Vec<_>>()});
     if let State::Waiting { on } = focus.state {
         data["unchanged_s"] = json!(t - run.activities[&on].changed_at);
     }
@@ -121,6 +139,11 @@ fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -
         label
     };
     let mut detail = summary(a);
+    if let State::Blocked { kind } = a.state
+        && detail.is_empty()
+    {
+        detail = format!("needs {kind:?}").to_lowercase();
+    }
     if let State::Waiting { on } = a.state {
         let dep = &run.activities[&on];
         detail = format!("{} idle {}s · {detail}", dep.label, t - dep.changed_at);
@@ -271,14 +294,10 @@ pub fn rex(run: &Run) -> String {
         State::Failed => "error",
     };
     let mut fields = format!("state={state}:app=clx");
-    if let Some(count) = &run.root().count
-        && count.total > 0
-        && state == "working"
+    if state == "working"
+        && let Some(percent) = run.percent()
     {
-        fields.push_str(&format!(
-            ":progress={}",
-            100u128 * count.done.min(count.total) as u128 / count.total as u128
-        ));
+        fields.push_str(&format!(":progress={percent}"));
     }
     format!("\x1b]7501;{fields}\x1b\\")
 }

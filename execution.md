@@ -1,18 +1,17 @@
-# clx 4 execution prototype
+# Running commands with clx 4
 
 Run independent programs under one live display with `clx run`, or replay
 a deterministic simulation with `clx demo`. The live host executes the
 command you supply. The demos only replay synthetic events.
 
-The host lives in a standalone, unpublished Cargo package requiring Rust
-1.97 or newer. The producer is an opt-in feature of the parent clx crate.
-The default build and its Rust 1.88 minimum are unchanged. The live pipe
-works on Unix. The demos also run on Windows.
+Install the binary with `cargo install clx --locked`. The Rust library and
+binary ship in the same crate and require Rust 1.88 or newer. The live
+pipe works on Unix. The demos also run on Windows.
 
 ## Run a mixed-language project
 
 On macOS or Linux with Bash, Python 3 and Node.js 18+ on PATH, run these
-commands from the prototype directory.
+commands from the repository root.
 
 ```sh
 cargo build --bins --examples
@@ -60,7 +59,7 @@ so export `CLX_PARENT_ID=build` for children or use `--parent build` on start.
 
 ## Connect a Rust CLI
 
-Enable `experimental-pipe` on a **local checkout** of clx. Call
+Add `clx = "4"` to your dependencies. On Unix call
 `clx::progress::pipe::attach()` before starting any jobs. It returns false
 without a compatible host, so the same binary can run on its own.
 
@@ -85,9 +84,9 @@ progress::stop();
 While attached, the parent draws the display. Local templates, properties
 and `message()` stay private. Only explicitly labeled jobs report progress.
 Use `activity_message()` for public details and `println()` for diagnostics.
-`Quiet` still suppresses output. A hidden job starts reporting when it
-becomes active. After the first terminal status, hiding or removal, create
-a fresh job for new work. The draft maps warnings to success.
+`Quiet` still suppresses output. A hidden or pending job starts reporting
+when it becomes active or a labeled child starts. After the first terminal status, hiding or removal, create
+a fresh job for new work. CLX/1 maps warnings to success.
 
 Use `activity_with_unit("Download", "bytes")` for transfers. The adapter
 samples large counters at 75 ms intervals, preserving changes of total,
@@ -96,18 +95,53 @@ bytes to KiB, MiB or GiB and drops the full bar when the next phase begins.
 
 ## Embed the host
 
-A Unix supervisor can depend on this directory by path and call
-`clx_prototype::host::run_command(command, label, format, events)`.
-Pass a `std::process::Command`, a public label, a `Format` and an optional
-path for a new event file. Run it in a dedicated process that owns signal
-handling. It returns the shell exit code. See [commands.rs](src/commands.rs)
-for the executable's argument handling and format selection.
+The Unix `Host` API accepts a regular Rust command. It detects terminal,
+CI and agent output automatically. Pass a short public label and run it
+in a dedicated supervisor process that owns signal handling.
+
+```rust
+use clx::execution::{Format, Host};
+use std::process::Command;
+
+fn main() -> std::io::Result<std::process::ExitCode> {
+    let mut command = Command::new("sh");
+    command.args(["-ec", "clx start --id test Tests; clx finish test"]);
+    let status = Host::new("Check project")
+        .format(Format::detect())
+        .run(command)?;
+    Ok(status.into())
+}
+```
+
+For a live terminal, `--rex` or `.rex(true)` enables OSC 7501 status.
+The host also reports progress through OSC 9;4 on supported terminals.
+A child that needs user input can signal `clx blocked test permission`
+and later `clx resume test`. A dependency wait uses `clx waiting test build`
+where `build` identifies a running activity. Only the former sets
+`requires_human` in a snapshot. Neither command reads stdin or approves work.
 
 A task runner can send one start and finish per task using
 `clx::progress::pipe::send`. Set `CLX_PARENT_ID` **on that task's command**
 to the ID in its start record. Siblings can run in parallel without
 changing the parent process environment. A child that only writes normal
-output needs no changes. This prototype does not ship changes to mise or hk.
+output needs no changes. A runner that owns its own event loop can feed
+received bytes to `clx::execution::protocol::Session` and use
+`clx::execution::render` directly.
+
+## CI and coding agents
+
+```sh
+clx run --format ci -- ./examples/ci.sh
+clx run --format agent -- ./examples/ci.sh
+clx run --format jsonl --events snapshots.jsonl -- ./examples/ci.sh
+```
+
+Agent detection takes precedence over a PTY. The CI and agent modes write
+plain milestones to stderr. Agent mode samples changed progress every 30
+seconds, CI every five. Both report changes of focus and the final result.
+JSONL mode writes live snapshots to a new file, including the exit code
+on the final line. The command retains stdout and stderr. Without
+`--format jsonl`, `--events` saves accepted worker records instead.
 
 ## Replay a simulation
 
@@ -160,11 +194,11 @@ across views with these commands.
 
 ## Implementation and limits
 
-`src/demo.rs` supplies public fixture events, `src/lib.rs` folds them into
-a run, and `src/render.rs` selects and formats the visible work. `src/main.rs`
+`src/execution/demo.rs` supplies public fixture events, `src/execution/mod.rs` folds them into
+a run, and `src/execution/render.rs` selects and formats the visible work. `src/bin/clx/main.rs`
 owns the replay clock and output streams. The fixtures model Aube and jdix
-behavior locally. Neither application is a dependency. The live host in `src/host.rs` validates
-incoming events through `src/protocol.rs` before feeding the same renderer.
+behavior locally. Neither application is a dependency. The live host in `src/execution/host.rs` validates
+incoming events through `src/execution/protocol.rs` before feeding the same renderer.
 There is no SSH transport, automatic history or live approval handler yet.
 
 ```sh

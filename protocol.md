@@ -1,6 +1,6 @@
 # CLX/1 · local progress over a pipe
 
-Draft for cooperating Unix processes. The parent starts a command with
+CLX/1 connects cooperating Unix processes. The parent starts a command with
 an inherited pipe for public progress. The command keeps its normal exit
 status and stdout contract. CLX messages do not execute commands, grant
 permissions or ask the host to answer prompts.
@@ -50,6 +50,9 @@ and drains pending data without waiting for every inherited writer to close.
   integers and cannot exceed the total.
 - `{"event":"reset","id":"unit"}` clears the previous count and detail
   when a new operation begins. Send absolute progress to start counting again.
+- `waiting` takes an `on` ID naming another active job. `blocked` takes a
+  `kind` of `auth`, `permission` or `question`. `resume` returns the activity
+  to running. The child handles input and decides when to resume.
 - Message replaces the current detail. Finish takes `success` or
   `failure`. Finish children before their parents. A finish record
   closes its own ID. The command's exit status is authoritative, including
@@ -80,9 +83,9 @@ stdio[fd] = fd;
 spawn("my-worker", [], { stdio });
 ```
 
-## Host behavior and prototype limits
+## Host behavior
 
-`clx run` and `host::run_command` execute real commands. In live mode the host pipes terminal
+`clx run` and `Host::run` execute real commands. In live mode the host pipes terminal
 stderr and any terminal stdout so it can clear the frame around ordinary
 output. As a result, children see those streams as pipes. Use
 `--format ci` or `--format agent` for direct stream inheritance, including
@@ -96,6 +99,8 @@ group, including workers in that group. When the host owns a controlling
 terminal it transfers foreground access before exec and takes it back at
 exit. Workers that detach into a separate process group are outside its scope. A missing executable returns 127 and permission denied 126.
 
+## Event files
+
 The outermost host can opt into `--events FILE`. It creates a new private
 file and writes normalized accepted records. This file contains neither
 timing nor the host exit status. It differs from the simulated
@@ -106,3 +111,16 @@ Treat the event file as observations. An interrupted worker may leave an
 open activity, for example when a sibling fails and the task runner kills
 remaining processes. Read the command exit status to determine the overall
 result. Never infer a successful run from a count of finish records.
+
+
+## Live snapshots
+
+Use `clx run --format jsonl --events FILE -- COMMAND` for state snapshots.
+Each line carries schema `clx.run.v1`, a monotonically increasing `seq`,
+`elapsed_s`, `run`, `activities`, `focus_id`, `requires_human`, `rejected` and
+`exit_code`. Snapshot IDs are local integers. The raw pipe uses string IDs.
+The host samples changed state at display cadence. The final snapshot
+includes the shell exit code. Previous snapshots have `exit_code: null`.
+An activity still running at that point did not report completion.
+Neither file includes command output. Applications must keep secrets out
+of labels, messages and units.

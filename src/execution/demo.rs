@@ -1,5 +1,5 @@
 //! Synthetic traces. Time is in simulated seconds. No subprocesses or network.
-use crate::{Blocker, Count, Event, State};
+use super::{Blocker, Count, Event, State};
 
 #[derive(Default)]
 pub struct Trace(pub Vec<(u32, Event)>);

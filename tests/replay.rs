@@ -1,4 +1,4 @@
-use clx_prototype::{Event, Run, State, demo, render};
+use clx::execution::{Event, Run, State, demo, render};
 use std::process::{Command, Output};
 
 fn at(scenario: &str, time: u32) -> Run {

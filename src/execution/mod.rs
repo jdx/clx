@@ -1,5 +1,21 @@
-//! A renderer-independent run. Only public, displayable data belongs here.
-use serde::Serialize;
+//! One display for a process tree. A Unix host supervises the command
+//! and accepts progress over CLX/1. Jobs publish only public activity data.
+//!
+//! ```no_run
+//! # #[cfg(unix)] {
+//! use clx::execution::Host;
+//! use std::process::Command;
+//!
+//! let mut check = Command::new("sh");
+//! check.args(["-c", "clx start --id tests Tests; clx finish tests"]);
+//! let exit = Host::new("Check project").run(check)?;
+//! # }
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! A task runner with its own event loop can feed CLX/1 bytes into
+//! `protocol::Session` and render the resulting [`Run`] itself.
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod demo;
@@ -15,7 +31,7 @@ pub enum State {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Blocker {
     Auth,
@@ -106,6 +122,27 @@ impl Run {
         }
         self.sequence += 1;
     }
+    /// Report a known root total, or the count of the only top-level
+    /// activity. Parallel jobs may use different units, so never add them.
+    pub fn percent(&self) -> Option<u8> {
+        let root = self.root();
+        let count = if let Some(count) = &root.count {
+            count
+        } else {
+            let mut top = self
+                .activities
+                .values()
+                .filter(|a| a.parent == Some(root.id));
+            let first = top.next()?;
+            if top.next().is_some() {
+                return None;
+            }
+            first.count.as_ref()?
+        };
+        (count.total > 0)
+            .then(|| (100u128 * count.done.min(count.total) as u128 / count.total as u128) as u8)
+    }
+
     pub fn depth(&self, item: &Activity) -> usize {
         let mut depth = 0;
         let mut next = item.parent;
@@ -129,7 +166,9 @@ impl Run {
         }
         self.activities
             .values()
-            .filter(|a| a.parent.is_some())
+            .filter(|a| {
+                a.parent.is_some() && (root.state != State::Failed || a.state == State::Failed)
+            })
             .min_by_key(|a| {
                 (
                     match a.state {
@@ -149,7 +188,9 @@ impl Run {
 pub mod protocol;
 
 #[cfg(unix)]
-pub mod host;
+mod host;
+#[cfg(unix)]
+pub use host::Host;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Format {
@@ -159,12 +200,21 @@ pub enum Format {
     Jsonl,
 }
 
-pub fn auto(tty: bool, agent: bool, ci: bool) -> Format {
-    if agent {
-        Format::Agent
-    } else if ci || !tty {
-        Format::Ci
-    } else {
-        Format::Terminal
+impl Format {
+    /// Select agent output first, including when a coding agent allocates a PTY.
+    pub fn detect() -> Self {
+        use std::io::IsTerminal;
+        let tty = std::io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb");
+        Self::select(tty, mise_agent_env::is_agent(), is_ci::cached())
+    }
+
+    pub fn select(tty: bool, agent: bool, ci: bool) -> Self {
+        if agent {
+            Format::Agent
+        } else if ci || !tty {
+            Format::Ci
+        } else {
+            Format::Terminal
+        }
     }
 }

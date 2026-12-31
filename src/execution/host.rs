@@ -1,9 +1,13 @@
 //! Unix host for CLX/1. Progress never shares a stream with command output.
 use super::Format;
-use crate::{
+use super::{
     Event, State,
     protocol::{self, Outcome, Record, Session},
     render,
+};
+use nix::{
+    libc,
+    sys::signal::{SigSet, SigmaskHow, Signal},
 };
 use std::{
     fs::File,
@@ -13,7 +17,7 @@ use std::{
         io::{AsRawFd, OwnedFd},
         process::{CommandExt, ExitStatusExt},
     },
-    path::Path,
+    path::PathBuf,
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
@@ -34,64 +38,113 @@ fn code(status: ExitStatus) -> u8 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8
 }
 
-/// Run a command in a dedicated CLI supervisor process. The outermost
-/// supervisor owns stderr, signal handling and optional event recording.
-/// A nested supervisor joins the existing session. Supply a public label,
-/// never a command line containing user arguments.
-pub fn run_command(
-    mut command: Command,
+/// A command supervisor. The outermost host owns the display and signal
+/// handling. Nested hosts register an activity on the inherited pipe.
+#[derive(Debug)]
+#[must_use]
+pub struct Host {
     label: String,
     format: Format,
-    events: Option<&Path>,
-) -> io::Result<u8> {
-    if format == Format::Jsonl {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "use an event file for live commands",
-        ));
+    events: Option<PathBuf>,
+    rex: bool,
+}
+
+impl Host {
+    /// Use a public label, without arguments or secrets. Automatically
+    /// select a display based on stderr, CI and agent detection.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            format: Format::detect(),
+            events: None,
+            rex: false,
+        }
     }
-    if protocol::descriptor().is_some() {
-        if events.is_some() {
+
+    /// Override detection. Captured terminals still use plain output.
+    pub fn format(mut self, format: Format) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Save accepted worker records to a new file with private permissions.
+    /// With [`Format::Jsonl`], save live snapshots and the final exit code instead.
+    pub fn events(mut self, path: impl Into<PathBuf>) -> Self {
+        self.events = Some(path.into());
+        self
+    }
+
+    /// Opt in to Rex OSC 7501 status metadata on live terminals.
+    pub fn rex(mut self, enabled: bool) -> Self {
+        self.rex = enabled;
+        self
+    }
+
+    /// Supervise a command in a dedicated CLI process and return its shell
+    /// exit code. The supervisor owns terminal and signal handling for the
+    /// run. Use inherited stdio. Live terminal streams are piped for redraws.
+    pub fn run(self, mut command: Command) -> io::Result<u8> {
+        let Self {
+            label,
+            format,
+            events,
+            rex,
+        } = self;
+        if label.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "only the outermost host can record events",
+                "empty command label",
             ));
         }
-        let id = format!("clx.{}", std::process::id());
-        protocol::send(&Record::Start {
-            id: id.clone(),
-            parent: Some(protocol::parent()),
-            label,
-            total: None,
-            unit: None,
-        })?;
-        let result = command.env("CLX_PARENT_ID", &id).status();
-        let outcome = if result.as_ref().is_ok_and(ExitStatus::success) {
-            Outcome::Success
+        if format == Format::Jsonl && events.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "live jsonl requires --events FILE to preserve command stdout",
+            ));
+        }
+        if protocol::descriptor().is_some() {
+            if events.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "only the outermost host can record events",
+                ));
+            }
+            let id = format!("clx.{}", std::process::id());
+            protocol::send(&Record::Start {
+                id: id.clone(),
+                parent: Some(protocol::parent()),
+                label,
+                total: None,
+                unit: None,
+            })?;
+            let result = command.env("CLX_PARENT_ID", &id).status();
+            let outcome = if result.as_ref().is_ok_and(ExitStatus::success) {
+                Outcome::Success
+            } else {
+                Outcome::Failure
+            };
+            let _ = protocol::send(&Record::Finish { id, outcome });
+            return match result {
+                Ok(status) => Ok(code(status)),
+                Err(error) => launch_error(error),
+            };
+        }
+        let log = events
+            .map(|path| {
+                File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+            })
+            .transpose()?;
+        let format = if format == Format::Terminal && !io::stderr().is_terminal() {
+            Format::Ci
         } else {
-            Outcome::Failure
+            format
         };
-        let _ = protocol::send(&Record::Finish { id, outcome });
-        return match result {
-            Ok(status) => Ok(code(status)),
-            Err(error) => launch_error(error),
-        };
+        execute(command, label, format, log, rex)
     }
-    let log = events
-        .map(|path| {
-            File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-        })
-        .transpose()?;
-    let format = if format == Format::Terminal && !io::stderr().is_terminal() {
-        Format::Ci
-    } else {
-        format
-    };
-    execute(command, label, format, log)
 }
 
 fn reader(stream: impl Into<OwnedFd>) -> io::Result<File> {
@@ -123,9 +176,42 @@ struct Display {
     partial: bool,
     printed: u64,
     tick: u32,
-    failure: Option<u32>,
+    focus: Option<(u32, State)>,
+    rex: bool,
+    last_rex: String,
+    last_osc: Option<(crate::osc::ProgressState, u8)>,
 }
 impl Display {
+    fn metadata(&mut self, run: &super::Run, finished: bool) {
+        use crate::osc::{self, ProgressState};
+        if self.rex {
+            let status = render::rex(run);
+            if status != self.last_rex {
+                let _ = write!(io::stderr(), "{status}");
+                self.last_rex = status;
+            }
+        }
+        if finished {
+            if self.last_osc.take().is_some() {
+                osc::clear_progress();
+            }
+            return;
+        }
+        let next = match run.focus().state {
+            State::Failed => (ProgressState::Error, 100),
+            State::Blocked { .. } => (ProgressState::Warning, 0),
+            _ => run
+                .percent()
+                .map_or((ProgressState::Indeterminate, 0), |n| {
+                    (ProgressState::Normal, n)
+                }),
+        };
+        if self.last_osc != Some(next) {
+            osc::set_progress(next.0, next.1);
+            self.last_osc = Some(next);
+        }
+    }
+
     fn clear(&mut self) {
         if self.previous > 0 {
             let _ = write!(io::stderr(), "{}", render::repaint(self.previous, &[]));
@@ -138,6 +224,23 @@ impl Display {
         let _ = stream.flush();
         self.partial = !bytes.ends_with(b"\n");
     }
+    fn snapshot(&mut self, session: &Session, t: u32, exit: Option<u8>, log: &mut Option<File>) {
+        let run = &session.run;
+        if self.printed == run.sequence && exit.is_none() {
+            return;
+        }
+        self.printed = run.sequence;
+        let mut data = render::live_snapshot(run, t);
+        data["exit_code"] = serde_json::json!(exit);
+        data["rejected"] = serde_json::json!(session.rejected);
+        if let Some(file) = log
+            && writeln!(file, "{data}").is_err()
+        {
+            *log = None;
+            let _ = writeln!(io::stderr(), "clx: unable to continue recording snapshots");
+        }
+    }
+
     fn draw(&mut self, session: &Session, format: Format, t: u32, finished: bool) {
         let run = &session.run;
         if run.sequence <= 1 || (self.partial && !finished) {
@@ -149,6 +252,7 @@ impl Display {
             self.partial = false;
         }
         if format == Format::Terminal {
+            self.metadata(run, finished);
             let (height, width) = console::Term::stderr().size();
             let rows = render::frame_at(
                 run,
@@ -168,9 +272,9 @@ impl Display {
             return;
         }
         let focus = run.focus();
-        let failure = (focus.state == State::Failed).then_some(focus.id);
+        let state = (focus.id, focus.state);
         if finished
-            || failure != self.failure
+            || Some(state) != self.focus
             || self.printed == 0
             || (t - self.tick >= if format == Format::Agent { 30 } else { 5 }
                 && self.printed != run.sequence)
@@ -178,27 +282,96 @@ impl Display {
             let _ = writeln!(io::stderr(), "{}", render::plain(run, t));
             self.printed = run.sequence;
             self.tick = t;
-            self.failure = failure;
+            self.focus = Some(state);
         }
     }
 }
 
-// Only change the foreground group if this supervisor already owns the
-// controlling terminal. A PTY supplied as stdin need not be controlling.
-struct Foreground(Option<libc::pid_t>);
+// An attached PTY isn't necessarily our controlling terminal. Never
+// take it from another foreground job.
+struct Foreground {
+    owner: Option<libc::pid_t>,
+    original_mask: Option<SigSet>,
+}
 
 impl Foreground {
     fn current() -> Self {
         // SAFETY: both calls take only integer arguments.
         let owner = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
-        Self((owner > 0 && owner == unsafe { libc::getpgrp() }).then_some(owner))
+        Self {
+            owner: (owner > 0 && owner == unsafe { libc::getpgrp() }).then_some(owner),
+            original_mask: None,
+        }
+    }
+
+    fn enable_writes(&mut self) -> io::Result<()> {
+        if self.owner.is_some() {
+            // Block only on the rendering thread, after spawn. The command
+            // keeps its normal signal mask even when stty tostop is set.
+            let mut mask = SigSet::empty();
+            mask.add(Signal::SIGTTOU);
+            self.original_mask = Some(mask.thread_swap_mask(SigmaskHow::SIG_BLOCK)?);
+        }
+        Ok(())
+    }
+
+    fn poll(
+        &mut self,
+        child: &mut std::process::Child,
+        display: &mut Display,
+        cancelling: bool,
+    ) -> io::Result<Option<ExitStatus>> {
+        let Some(owner) = self.owner else {
+            return child.try_wait();
+        };
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: pid is our unreaped child. waitpid writes one int.
+        // try_wait alone does not report a stop (Ctrl-Z).
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        if result < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        if result == 0 {
+            return Ok(None);
+        }
+        if !libc::WIFSTOPPED(status) {
+            return Ok(Some(ExitStatus::from_raw(status)));
+        }
+        if !cancelling {
+            display.clear();
+            set_foreground(owner)?;
+            // SAFETY: suspend this supervisor only. The invoking shell can
+            // now reclaim the terminal and later resume us via fg or bg.
+            unsafe {
+                libc::raise(libc::SIGSTOP);
+            }
+            if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == owner {
+                set_foreground(pid)?;
+            } else {
+                // The shell resumed the job in the background.
+                self.owner = None;
+            }
+        }
+        // SAFETY: the stopped group still belongs to our child.
+        unsafe {
+            libc::kill(-pid, libc::SIGCONT);
+        }
+        Ok(None)
     }
 }
 
 impl Drop for Foreground {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
+        if let Some(group) = self.owner {
             let _ = set_foreground(group);
+        }
+        if let Some(mask) = self.original_mask.take() {
+            let _ = mask.thread_set_mask();
         }
     }
 }
@@ -232,6 +405,7 @@ fn execute(
     label: String,
     format: Format,
     mut log: Option<File>,
+    rex: bool,
 ) -> io::Result<u8> {
     let (read, write) = io::pipe()?;
     let mut pipe = reader(read)?;
@@ -240,8 +414,8 @@ fn execute(
         .env("CLX_PROTOCOL_VERSION", protocol::VERSION)
         .env("CLX_PROGRESS_FD", fd.to_string())
         .env("CLX_PARENT_ID", protocol::ROOT);
-    let foreground = Foreground::current();
-    let transfer = foreground.0.is_some();
+    let mut foreground = Foreground::current();
+    let transfer = foreground.owner.is_some();
     command.process_group(0);
     // Set inheritance only in the child. Never leak the pipe to other spawns.
     // SAFETY: fcntl is async-signal-safe; write stays alive through spawn.
@@ -270,10 +444,14 @@ fn execute(
         Err(error) => return launch_error(error),
     };
     drop(write);
+    foreground.enable_writes()?;
     let mut stdout = child.stdout.take().map(reader).transpose()?;
     let mut stderr = child.stderr.take().map(reader).transpose()?;
     let mut session = Session::new(label);
-    let mut display = Display::default();
+    let mut display = Display {
+        rex,
+        ..Display::default()
+    };
     let start = Instant::now();
     let mut next = Duration::from_millis(150);
     let mut cancellation = None;
@@ -292,10 +470,11 @@ fn execute(
                 cancellation = Some((sig, elapsed + Duration::from_secs(2)));
             }
         }
-        let result = child.try_wait()?;
+        let result = foreground.poll(&mut child, &mut display, cancellation.is_some())?;
         drain(&mut pipe, |bytes| {
             session.feed(t, bytes, |event| {
-                if let Some(file) = log.as_mut()
+                if format != Format::Jsonl
+                    && let Some(file) = log.as_mut()
                     && writeln!(file, "{}", serde_json::to_string(event).unwrap()).is_err()
                 {
                     log = None;
@@ -314,7 +493,11 @@ fn execute(
             break status;
         }
         if elapsed >= next && cancellation.is_none() {
-            display.draw(&session, format, t, false);
+            if format == Format::Jsonl {
+                display.snapshot(&session, t, None, &mut log);
+            } else {
+                display.draw(&session, format, t, false);
+            }
             next = elapsed + Duration::from_millis(100);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -322,7 +505,7 @@ fn execute(
     drop(foreground);
     let exit = cancellation.map_or_else(|| code(status), |(sig, _)| 128 + sig as u8);
     let t = start.elapsed().as_secs() as u32;
-    if session.run.sequence > 1 {
+    if session.run.sequence > 1 || format == Format::Jsonl {
         let completed = session
             .run
             .activities
@@ -350,7 +533,11 @@ fn execute(
                 count: None,
             },
         );
-        display.draw(&session, format, t, true);
+        if format == Format::Jsonl {
+            display.snapshot(&session, t, Some(exit), &mut log);
+        } else {
+            display.draw(&session, format, t, true);
+        }
     }
     if session.rejected > 0 {
         let _ = writeln!(

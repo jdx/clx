@@ -52,7 +52,7 @@ pub(crate) static SPINNERS: LazyLock<HashMap<String, Spinner>> = LazyLock::new(|
         spinner!("circle", &["◴", "◷", "◶", "◵"], 200),
         // Box Drawing
         spinner!("bounce", &["⠁", "⠂", "⠄", "⠂"], 200),
-        spinner!("arc", &["◜", "◠", "◝", "◞", "◡", "◟"], 200),
+        spinner!("arc", &["◜", "◝", "◞", "◟"], 200),
         spinner!("box_bounce", &["▖", "▘", "▝", "▗"], 200),
         // Aesthetic
         spinner!("star", &["✶", "✸", "✹", "✺", "✹", "✷"], 200),

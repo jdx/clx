@@ -1,6 +1,7 @@
 #![cfg(unix)]
+use nix::libc;
 
-use clx_prototype::{State, protocol::Session};
+use clx::execution::{State, protocol::Session};
 use std::{
     io::{BufRead, BufReader},
     process::{Command, Stdio},
@@ -228,7 +229,7 @@ fn byte_counts_are_scaled_and_clear_when_a_download_finishes() {
 "#,
         |_| {},
     );
-    let rows = clx_prototype::render::frame(&session.run, 0, 80, 12, false);
+    let rows = clx::execution::render::frame(&session.run, 0, 80, 12, false);
     assert!(rows[1].contains("1.0/2.0 MiB"));
     assert!(rows[1].contains("━"));
     session.feed(
@@ -238,7 +239,80 @@ fn byte_counts_are_scaled_and_clear_when_a_download_finishes() {
 "#,
         |_| {},
     );
-    let rows = clx_prototype::render::frame(&session.run, 1, 80, 12, false);
+    let rows = clx::execution::render::frame(&session.run, 1, 80, 12, false);
     assert!(rows[1].contains("extract"));
     assert!(!rows[1].contains("MiB") && !rows[1].contains("━"));
+}
+
+#[test]
+fn blockers_and_dependency_waits_are_live_states() {
+    let mut session = Session::new("Build".into());
+    session.feed(
+        0,
+        br#"{"event":"start","id":"a","label":"Compile"}
+{"event":"start","id":"b","label":"Download"}
+{"event":"waiting","id":"a","on":"b"}
+"#,
+        |_| {},
+    );
+    assert!(matches!(session.run.focus().state, State::Waiting { .. }));
+    session.feed(
+        1,
+        br#"{"event":"blocked","id":"b","kind":"permission"}
+"#,
+        |_| {},
+    );
+    assert!(clx::execution::render::plain(&session.run, 1).contains("needs permission"));
+    assert!(clx::execution::render::rex(&session.run).contains("blocked:kind=permission"));
+    session.feed(
+        2,
+        br#"{"event":"resume","id":"b"}
+{"event":"resume","id":"a"}
+{"event":"waiting","id":"a","on":"a"}
+"#,
+        |_| {},
+    );
+    assert_eq!(session.run.focus().state, State::Running);
+    assert_eq!(session.rejected, 1);
+}
+
+#[test]
+fn jsonl_captures_real_exit_without_mixing_streams() {
+    let path = std::env::temp_dir().join(format!("clx-live-{}.jsonl", std::process::id()));
+    let out = clx()
+        .args(["run", "--format", "jsonl", "--events"])
+        .arg(&path)
+        .args([
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        "$CLX" start --id build --total 2 Build
+        "$CLX" advance build
+        "$CLX" blocked build permission
+        printf 'result'
+        printf 'diagnostic' >&2
+        sleep 1
+        "$CLX" resume build
+        "$CLX" finish build failure
+        exit 19"#,
+        ])
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let snapshots = text
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(out.status.code(), Some(19));
+    assert_eq!(out.stdout, b"result");
+    assert_eq!(out.stderr, b"diagnostic");
+    assert!(snapshots.iter().any(|s| s["requires_human"] == true));
+    let end = snapshots.last().unwrap();
+    assert_eq!(end["schema"], "clx.run.v1");
+    assert_eq!(end["simulated"], false);
+    assert_eq!(end["exit_code"], 19);
+    assert_eq!(end["activities"][0]["state"], "failed");
+    assert_eq!(end["rejected"], 0);
 }

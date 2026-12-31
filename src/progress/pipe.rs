@@ -1,10 +1,10 @@
-//! Experimental CLX/1 producer. Only public labels, explicitly reported
+//! CLX/1 producer. Only public labels, explicitly reported
 //! details and counters cross the pipe. Templates and logs remain private.
 //!
 //! Call [`attach`] once before building any jobs. With no compatible parent,
 //! the regular output settings apply. With a parent, only jobs marked with
 //! [`super::ProgressJobBuilder::activity`] emit progress. Diagnostics still
-//! go to stderr. See the draft protocol in the repository for the wire format.
+//! go to stderr. See the protocol in the repository for the wire format.
 use super::{ProgressJob, ProgressStatus};
 use nix::libc;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,17 @@ pub enum Record {
         total: u64,
         #[serde(default)]
         unit: Option<String>,
+    },
+    Waiting {
+        id: String,
+        on: String,
+    },
+    Blocked {
+        id: String,
+        kind: crate::execution::Blocker,
+    },
+    Resume {
+        id: String,
     },
     Reset {
         id: String,
@@ -159,6 +170,7 @@ pub fn attached() -> bool {
 enum Phase {
     #[default]
     New,
+    Ancestor,
     Started {
         count: Option<Sample>,
     },
@@ -205,6 +217,40 @@ impl Activity {
         }
     }
 
+    // A child can run before its parent changes from hidden or pending.
+    // Announce labeled ancestors first. Locks are acquired only up the tree,
+    // holding the parent until this start is written so a finish cannot race it.
+    fn start(&self, job: &ProgressJob) -> io::Result<()> {
+        let parent = job.parent.upgrade();
+        let mut parent_id = HOST.get().cloned();
+        let mut guard = None;
+        if let Some(parent) = &parent
+            && let Some(activity) = &parent.activity
+        {
+            let mut phase = activity.phase.lock().unwrap();
+            if matches!(*phase, Phase::New) {
+                *phase = if activity.start(parent).is_ok() {
+                    Phase::Ancestor
+                } else {
+                    Phase::Finished
+                };
+            }
+            if !matches!(*phase, Phase::Finished) {
+                parent_id = Some(job_id(parent));
+                guard = Some(phase);
+            }
+        }
+        let result = send(&Record::Start {
+            id: job_id(job),
+            parent: parent_id,
+            label: self.label.clone(),
+            total: None,
+            unit: None,
+        });
+        drop(guard);
+        result
+    }
+
     // Serialize just this job's notifications. Never hold the global job
     // list, terminal lock or a counter lock while writing to a pipe.
     pub(super) fn report(&self, job: &ProgressJob, message: Option<&str>, removed: bool) {
@@ -215,29 +261,11 @@ impl Activity {
         let status = job.status.lock().unwrap().clone();
         let finishing = removed || !(status.is_active() || status == ProgressStatus::Pending);
         let id = job_id(job);
-        if matches!(*phase, Phase::New) {
-            if removed || matches!(status, ProgressStatus::Hide | ProgressStatus::Pending) {
+        if matches!(*phase, Phase::New | Phase::Ancestor) {
+            if !removed && matches!(status, ProgressStatus::Hide | ProgressStatus::Pending) {
                 return;
             }
-            let parent = job
-                .parent
-                .upgrade()
-                .filter(|p| {
-                    p.activity
-                        .as_ref()
-                        .is_some_and(|a| matches!(*a.phase.lock().unwrap(), Phase::Started { .. }))
-                })
-                .map(|p| job_id(&p))
-                .or_else(|| HOST.get().cloned());
-            if send(&Record::Start {
-                id: id.clone(),
-                parent,
-                label: self.label.clone(),
-                total: None,
-                unit: None,
-            })
-            .is_err()
-            {
+            if matches!(*phase, Phase::New) && (removed || self.start(job).is_err()) {
                 *phase = Phase::Finished;
                 return;
             }

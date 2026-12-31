@@ -23,6 +23,7 @@
 //!
 //! ## Modules
 //!
+//! - [`execution`] - Shared displays, command supervision and structured progress events
 //! - [`progress`] - Hierarchical progress indicators with spinners and templates
 //! - [`osc`] - OSC 9;4 terminal progress bar integration
 //! - [`style`] - Color and formatting utilities for terminal output
@@ -40,6 +41,7 @@
 pub use error::{Error, Result};
 
 mod error;
+pub mod execution;
 pub mod osc;
 pub mod progress;
 mod progress_bar;

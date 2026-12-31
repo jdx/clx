@@ -1,12 +1,11 @@
 use super::invalid;
-use clx_prototype::{
-    Format, auto, host,
+use clx::execution::{
+    Blocker, Format, Host,
     protocol::{self, Outcome, Record},
 };
 use std::{
-    env,
     ffi::{OsStr, OsString},
-    io::{self, IsTerminal},
+    io,
     path::Path,
     process::Command,
 };
@@ -37,6 +36,21 @@ pub fn helper(args: Vec<String>) -> io::Result<u8> {
                 label,
             }
         }
+        "reset" => Record::Reset { id: next()? },
+        "resume" => Record::Resume { id: next()? },
+        "waiting" => Record::Waiting {
+            id: next()?,
+            on: next()?,
+        },
+        "blocked" => Record::Blocked {
+            id: next()?,
+            kind: match next()?.as_str() {
+                "auth" => Blocker::Auth,
+                "permission" => Blocker::Permission,
+                "question" => Blocker::Question,
+                _ => return Err(invalid("expected auth, permission or question")),
+            },
+        },
         "advance" => Record::Advance {
             id: next()?,
             by: args.next().map(|v| number(&v)).transpose()?.unwrap_or(1),
@@ -96,21 +110,24 @@ fn number(value: &str) -> io::Result<u64> {
 }
 pub fn run(args: Vec<OsString>) -> io::Result<u8> {
     let mut args = args.into_iter();
-    let tty = io::stderr().is_terminal() && env::var("TERM").as_deref() != Ok("dumb");
-    let mut format = auto(tty, mise_agent_env::is_agent(), is_ci::cached());
+    let mut format = Format::detect();
+    let mut rex = false;
     let mut events = None;
     loop {
         match args.next().as_deref().and_then(OsStr::to_str) {
             Some("--") => break,
+            Some("--rex") => rex = true,
             Some("--events") => {
                 events = Some(args.next().ok_or_else(|| invalid("expected event file"))?)
             }
             Some("--format") => {
                 format = match args.next().as_deref().and_then(OsStr::to_str) {
+                    Some("auto") => Format::detect(),
                     Some("agent") => Format::Agent,
                     Some("ci") => Format::Ci,
+                    Some("jsonl") => Format::Jsonl,
                     Some("terminal") => Format::Terminal,
-                    _ => return Err(invalid("expected terminal, agent or ci")),
+                    _ => return Err(invalid("expected auto, terminal, agent, ci or jsonl")),
                 }
             }
             _ => {
@@ -130,5 +147,9 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
         .into_owned();
     let mut command = Command::new(program);
     command.args(args);
-    host::run_command(command, label, format, events.as_deref().map(Path::new))
+    let mut host = Host::new(label).format(format).rex(rex);
+    if let Some(path) = events {
+        host = host.events(path);
+    }
+    host.run(command)
 }
