@@ -94,7 +94,7 @@ impl Writer {
     fn deliver(&self, fd: i32, line: Vec<u8>) -> io::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.stopped.load(Relaxed) {
-            return Ok(());
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let tx = self.tx.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel::<Write>(64);
@@ -117,7 +117,7 @@ impl Writer {
                 .ok()?;
             Some(tx)
         });
-        let Some(tx) = tx else { return Ok(()) };
+        let tx = tx.as_ref().ok_or(io::ErrorKind::WouldBlock)?;
         // SAFETY: duplicate the inherited pipe, never take ownership of it.
         let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
         if raw < 0 {
@@ -133,7 +133,7 @@ impl Writer {
             Ok(result) => result,
             Err(_) => {
                 self.stopped.store(true, Relaxed);
-                Ok(())
+                Err(io::ErrorKind::WouldBlock.into())
             }
         }
     }
@@ -235,12 +235,16 @@ mod tests {
         // Leave the reader open but deliberately undrained.
         let start = Instant::now();
         for _ in 0..8192 {
-            transport.deliver(fd, vec![b'x'; MAX_RECORD]).unwrap();
-            if transport.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(error) = transport.deliver(fd, vec![b'x'; MAX_RECORD]) {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
                 break;
             }
         }
         assert!(transport.stopped.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            transport.deliver(fd, b"start".to_vec()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(start.elapsed() < Duration::from_secs(3));
         // SAFETY: writer is still alive.
         assert_eq!(

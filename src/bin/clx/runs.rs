@@ -6,7 +6,8 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -24,34 +25,50 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
 pub fn latest(path: &Path) -> io::Result<Value> {
     // Bound the initial read for one-shot callers. A watcher can wait
     // longer if the writer is still alive.
-    let mut file = File::open(path)?;
+    read_latest(&File::open(path)?)
+}
+
+fn read_latest(file: &File) -> io::Result<Value> {
     for _ in 0..50 {
-        if let Some(data) = last_complete(&mut file)? {
+        if let Some(data) = last_complete(file)? {
             return Ok(data);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    last_complete(&mut file)?
+    last_complete(file)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no complete snapshot yet"))
 }
 
-fn last_complete(file: &mut File) -> io::Result<Option<Value>> {
-    let end = file.seek(SeekFrom::End(0))?;
+fn last_complete(file: &File) -> io::Result<Option<Value>> {
+    let before = file.metadata()?;
+    let end = before.len();
     // Most samples fit in a single read. Ignore the unfinished last line,
     // then grow only until we have a complete preceding snapshot.
     let mut size = 8192;
     let mut tail = Vec::new();
     loop {
         let start = end.saturating_sub(size);
-        file.seek(SeekFrom::Start(start))?;
-        tail.clear();
-        file.by_ref().take(end - start).read_to_end(&mut tail)?;
+        // One positional read cannot splice together bytes from before
+        // and after truncation. On a short read, re-sample the file size.
+        tail.resize((end - start) as usize, 0);
+        if file.read_at(&mut tail, start)? != tail.len() {
+            return Ok(None);
+        }
         let mut lines = tail.rsplit(|b| *b == b'\n');
         lines.next();
         if let Some(line) = lines.next()
             && (start == 0 || lines.next().is_some())
         {
-            return parse(line).map(Some);
+            return match parse(line) {
+                Ok(value) => Ok(Some(value)),
+                Err(e) => {
+                    let after = file.metadata()?;
+                    if after.len() != end || after.modified()? != before.modified()? {
+                        return Ok(None);
+                    }
+                    Err(e)
+                }
+            };
         }
         if start == 0 {
             return Ok(None);
@@ -129,9 +146,16 @@ pub fn slowest(data: &Value, n: usize) -> Vec<Value> {
 fn list(json: bool) -> io::Result<()> {
     let mut rows = vec![];
     for path in recording::list()? {
-        let Ok(data) = latest(&path) else { continue };
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        // An unlocked recording must be read after acquiring the lock.
+        let finished = file.try_lock_shared().is_ok();
+        let Ok(data) = read_latest(&file) else {
+            continue;
+        };
         let id = path.file_stem().unwrap().to_string_lossy();
-        let state = if data["exit_code"].is_null() && File::open(&path)?.try_lock_shared().is_ok() {
+        let state = if data["exit_code"].is_null() && finished {
             "interrupted".into()
         } else {
             text(&data["run"]["state"])
@@ -187,12 +211,15 @@ fn summary(data: &Value) -> Value {
     } else {
         "running"
     };
-    let path = paths(data)
-        .remove(&focus["id"].as_u64().unwrap_or_default())
+    let names = paths(data);
+    let path = names
+        .get(&focus["id"].as_u64().unwrap_or_default())
+        .cloned()
         .unwrap_or_else(|| text(&focus["label"]));
     json!({
         "run_id": data["run_id"], "seq": data["seq"], "elapsed_s": data["elapsed_s"],
         "state": state, "activity": path, "reason": focus["kind"],
+        "on": focus["on"], "waiting_for": focus["on"].as_u64().and_then(|id| names.get(&id)),
         "detail": focus["detail"], "count": focus["count"], "metrics": focus["metrics"],
         "requires_human": data["requires_human"], "exit_code": data["exit_code"],
         "failures": data["report"]["failures"], "stalls": data["report"]["stall_count"],
@@ -206,6 +233,9 @@ fn show(row: &Value, json: bool) {
         return;
     }
     let mut detail = text(&row["detail"]);
+    if let Some(id) = row["on"].as_u64() {
+        detail = format!("waiting for #{} {}", id, text(&row["waiting_for"]));
+    }
     if let Some(reason) = row["reason"].as_str() {
         detail = format!("needs {}", text(&Value::from(reason)))
     }
@@ -255,7 +285,8 @@ fn replay(path: &Path, json: bool) -> io::Result<()> {
                 a["count"],
                 a["metrics"],
                 a["result"],
-                a["kind"]
+                a["kind"],
+                a["on"]
             ]);
             if previous.get(&id) == Some(&key) {
                 continue;
@@ -265,6 +296,7 @@ fn replay(path: &Path, json: bool) -> io::Result<()> {
             row["elapsed_s"] = data["elapsed_s"].clone();
             row["activity"] = json!(names.get(&id));
             row["reason"] = a["kind"].clone();
+            row["waiting_for"] = json!(a["on"].as_u64().and_then(|id| names.get(&id)));
             if a["result"].is_string() {
                 row["state"] = a["result"].clone()
             }
@@ -289,7 +321,7 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
     let mut stamp = None;
     let mut managed = false;
     loop {
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let meta = file.metadata()?;
         let current = (meta.len(), meta.modified()?);
         // Recheck once the writer exits, even if it did not write a final record.
@@ -298,7 +330,7 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        let data = match latest(path) {
+        let data = match read_latest(&file) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 match file.try_lock_shared() {
                     Err(std::fs::TryLockError::WouldBlock) => {
@@ -307,7 +339,7 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
                     }
                     Err(error) => return Err(error.into()),
                     // The final write may have landed between the read and the lock.
-                    Ok(()) => last_complete(&mut file)?.ok_or(e)?,
+                    Ok(()) => last_complete(&file)?.ok_or(e)?,
                 }
             }
             other => other?,
@@ -485,4 +517,23 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
         _ => unreachable!(),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_distinguishes_changes_to_the_wait_target() {
+        let mut sample = json!({"focus_id": 4, "activities": [
+            {"id": 2, "label": "compile"}, {"id": 3, "label": "lint"},
+            {"id": 4, "state": "waiting", "on": 2}
+        ]});
+        let first = summary(&sample);
+        sample["activities"][2]["on"] = json!(3);
+        let second = summary(&sample);
+        assert_eq!(first["waiting_for"], "compile");
+        assert_eq!(second["waiting_for"], "lint");
+        assert_ne!(first["on"], second["on"]);
+    }
 }

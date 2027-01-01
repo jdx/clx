@@ -248,3 +248,27 @@ fn live_readers_wait_for_a_complete_sample_without_taking_the_writer_lock() {
     let data: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(data["exit_code"], 0);
 }
+
+#[test]
+fn waiting_target_changes_are_visible_in_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut samples = String::new();
+    for on in [2, 3] {
+        let data = serde_json::json!({
+            "schema": "clx.run.v1", "seq": on, "elapsed_s": 1,
+            "run": {"label": "ci"}, "focus_id": 4,
+            "activities": [
+                {"id": 2, "label": "compile", "state": "running"},
+                {"id": 3, "label": "lint", "state": "running"},
+                {"id": 4, "label": "package", "state": "waiting", "on": on}
+            ]
+        });
+        samples.push_str(&format!("{data}\n"));
+    }
+    fs::write(home.join("wait.jsonl"), samples).unwrap();
+    let output = cli(home).args(["replay", "wait.jsonl"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("waiting for #2 compile"), "{text}");
+    assert!(text.contains("waiting for #3 lint"), "{text}");
+}

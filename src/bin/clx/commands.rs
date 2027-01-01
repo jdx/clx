@@ -10,6 +10,14 @@ use std::{
     process::Command,
 };
 pub fn helper(args: Vec<String>) -> io::Result<u8> {
+    // A full host pipe must not fail the script invoking a progress helper.
+    match emit(args) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+        result => result,
+    }
+}
+
+fn emit(args: Vec<String>) -> io::Result<u8> {
     let mut args = args.into_iter();
     let cmd = args.next().unwrap();
     let mut next = || args.next().ok_or_else(|| invalid("missing argument"));
