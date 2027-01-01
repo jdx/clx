@@ -76,6 +76,16 @@ clx inspect "$run_dir/run.jsonl" --json
 ```
 
 At 16 seconds, look for the byte count, idle time and waiting activity.
+When a step fails, use `clx inspect "$run_dir/run.jsonl" --failures` to
+expand up to 128 recent failed steps with parent paths and the last public
+message. Add `--json` for structured activity IDs, paths, an `omitted` count
+and an `action` suggestion when a run fails, stalls or needs input. The
+ordinary snapshot includes up to eight entries in `report.recent_failures`
+and the last 128 `report.failure_ids`, newest first. For older files clx
+falls back to timestamps with one-second precision.
+These are progress messages. Keep credentials and private diagnostics on
+the command's own streams.
+
 The final report shows the retry, the longest pause and the time spent
 on each slow operation. Timing includes time spent waiting. The most recent
 public milestones survive even when their activities leave the display.
@@ -138,7 +148,7 @@ fn main() -> std::io::Result<std::process::ExitCode> {
 }
 ```
 
-For a live terminal, `--rex` or `.rex(true)` enables OSC 7501 status.
+For a live terminal, `clx run --rex`, `CLX_REX=1 clx run` or `.rex(true)` enables OSC 7501 status.
 The host also reports progress through OSC 9;4 on supported terminals.
 A child that needs user input can signal `clx blocked test permission`
 and later `clx resume test`. A dependency wait uses `clx waiting test build`

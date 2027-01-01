@@ -572,3 +572,113 @@ fn inspect_keeps_longest_pause_after_recovery_leaves_recent_history() {
             .contains("Longest pause  host → llvm  41s idle")
     );
 }
+
+#[test]
+fn failure_inspection_expands_paths_without_command_output() {
+    let path = std::env::temp_dir().join(format!("clx-failures-{}.jsonl", std::process::id()));
+    let out = clx()
+        .args(["run", "--format", "jsonl", "--events"])
+        .arg(&path)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"
+            "$CLX" start --id host mac-ci
+            "$CLX" start --id job --parent host Health
+            "$CLX" message job "port unavailable"
+            echo private >&2
+            "$CLX" finish job failure
+            "$CLX" finish host
+            exit 7"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    let text = clx()
+        .arg("inspect")
+        .arg(&path)
+        .arg("--failures")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("mac-ci → Health") && text.contains("port unavailable"),
+        "{text}"
+    );
+    let out = clx()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--json", "--failures"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["activities"].as_array().unwrap().len(), 1);
+    assert_eq!(data["activities"][0]["path"], "mac-ci → Health");
+    assert_eq!(
+        data["report"]["recent_failures"][0]["detail"],
+        "port unavailable"
+    );
+    assert!(data["action"].as_str().unwrap().contains("stderr"));
+    assert!(!data.to_string().contains("private"));
+}
+
+#[test]
+fn narrow_rows_keep_counts_and_tall_frames_fit_more_work() {
+    let mut session = Session::new("run".into());
+    for i in 0..10 {
+        let start = serde_json::json!({"event":"start","id":format!("job{i}"),"label":"a very long package name that needs truncation","total":123});
+        session.feed(0, format!("{start}\n").as_bytes(), |_| {});
+    }
+    let narrow = clx::execution::render::frame(&session.run, 1, 34, 24, false);
+    assert!(narrow[1].contains("0/123"), "{narrow:?}");
+    assert!(
+        narrow
+            .iter()
+            .all(|line| console::measure_text_width(line) < 34)
+    );
+    let tall = clx::execution::render::frame(&session.run, 1, 100, 48, false);
+    assert_eq!(tall.len(), 11);
+}
+
+#[test]
+fn inspect_prioritizes_recent_live_failures_over_a_stall() {
+    let path = std::env::temp_dir().join(format!("clx-live-failure-{}", std::process::id()));
+    let activities: Vec<_> = (2..=131)
+        .map(|id| serde_json::json!({"id":id,"state":"failed","changed_at":1,"label":"work"}))
+        .collect();
+    let live = serde_json::json!({"schema":"clx.run.v1","run":{"state":"running"},
+        "activities":activities,"report":{"failure_ids":(4..=131).rev().collect::<Vec<_>>(),"stalls":[{"id":132}]}});
+    std::fs::write(&path, format!("{live}\n")).unwrap();
+    let out = clx()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--failures", "--json"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["activities"][0]["id"], 131);
+    assert_eq!(data["activities"][127]["id"], 4);
+    assert_eq!(data["omitted"], 2);
+    assert!(data["action"].as_str().unwrap().contains("failed step"));
+}
+
+#[test]
+fn successful_run_keeps_optional_failures_without_retry_advice() {
+    let path = std::env::temp_dir().join(format!("clx-optional-{}", std::process::id()));
+    let snapshot = serde_json::json!({"schema":"clx.run.v1","run":{"state":"done"},"exit_code":0,
+        "activities":[{"id":2,"state":"failed","changed_at":1,"label":"optional check"}]});
+    std::fs::write(&path, format!("{snapshot}\n")).unwrap();
+    let out = clx()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--failures", "--json"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["activities"][0]["path"], "optional check");
+    assert!(data["action"].is_null());
+}
