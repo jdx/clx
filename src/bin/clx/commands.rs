@@ -195,9 +195,14 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         .flatten()
         .filter_map(|item| item["id"].as_u64())
         .collect::<std::collections::HashSet<_>>();
+    let child_failed = data["activities"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|a| a["state"] == "failed"));
     let action = if data["requires_human"] == true {
         Some("Ask the operator to resolve the blocked activity")
-    } else if data["exit_code"].as_i64().is_some_and(|n| n != 0) || data["run"]["state"] == "failed"
+    } else if child_failed
+        || data["exit_code"].as_i64().is_some_and(|n| n != 0)
+        || data["run"]["state"] == "failed"
     {
         Some("Check the failed step and the command's stderr before retrying")
     } else if data["exit_code"].is_null() && !stalls.is_empty() {
@@ -206,9 +211,17 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         None
     };
     data["action"] = serde_json::json!(action);
+    let order: std::collections::HashMap<_, _> = data["report"]["failure_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_FAILURES)
+        .enumerate()
+        .filter_map(|(i, id)| Some((id.as_u64()?, i)))
+        .collect();
     if let Some(items) = data["activities"].as_array_mut() {
         if failures {
-            expand_failures(items);
+            expand_failures(items, &order);
         } else {
             // Keep blockers and the focused operation ahead of routine work.
             items.retain(|a| a["state"] != "done");
@@ -331,10 +344,21 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
 // duplicate unbounded amounts of parent text in a malformed file.
 const MAX_FAILURES: usize = 128;
 
-fn expand_failures(items: &mut Vec<serde_json::Value>) {
+fn expand_failures(
+    items: &mut Vec<serde_json::Value>,
+    order: &std::collections::HashMap<u64, usize>,
+) {
     // Derive paths before discarding successful ancestors. This also works
     // with older recordings that lack report.recent_failures.
-    items.sort_by_key(|a| std::cmp::Reverse(a["changed_at"].as_u64()));
+    items.sort_by_key(|a| {
+        (
+            a["id"]
+                .as_u64()
+                .and_then(|id| order.get(&id).copied())
+                .unwrap_or(usize::MAX),
+            std::cmp::Reverse(a["changed_at"].as_u64()),
+        )
+    });
     let by_id: std::collections::HashMap<_, _> = items
         .iter()
         .filter_map(|a| Some((a["id"].as_u64()?, a)))

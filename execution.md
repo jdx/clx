@@ -80,7 +80,9 @@ When a step fails, use `clx inspect "$run_dir/run.jsonl" --failures` to
 expand up to 128 recent failed steps with parent paths and the last public
 message. Add `--json` for structured activity IDs, paths, an `omitted` count
 and an `action` suggestion when a run fails, stalls or needs input. The
-ordinary snapshot includes up to eight entries in `report.recent_failures`.
+ordinary snapshot includes up to eight entries in `report.recent_failures`
+and the last 128 `report.failure_ids`, newest first. For older files clx
+falls back to timestamps with one-second precision.
 These are progress messages. Keep credentials and private diagnostics on
 the command's own streams.
 

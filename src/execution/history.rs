@@ -20,6 +20,8 @@ struct Timing {
 #[derive(Default)]
 pub(super) struct History {
     timing: BTreeMap<u32, Timing>,
+    // Event order, newest first. Whole-second timestamps often tie.
+    failure_ids: VecDeque<u32>,
     recent: VecDeque<(u32, u32, String)>,
     pub revision: u64,
     notice: Option<(u32, String)>,
@@ -116,7 +118,11 @@ impl History {
                 }
                 self.note(t, id, &a.detail);
             }
-            Record::Finish { .. } if a.state == State::Failed => self.note(t, id, "failed"),
+            Record::Finish { .. } if a.state == State::Failed => {
+                self.failure_ids.push_front(id);
+                self.failure_ids.truncate(128);
+                self.note(t, id, "failed");
+            }
             Record::Blocked { .. } => self.note(t, id, "requires input"),
             Record::Resume { .. } => self.note(t, id, "resumed"),
             _ => {}
@@ -170,14 +176,12 @@ impl History {
         let mut slow = Vec::new();
         let mut retries = 0u64;
         let mut failed = 0;
-        let mut failures = Vec::new();
         let mut longest = (0, 0);
         for (&id, m) in &self.timing {
             let a = &run.activities[&id];
             retries += u64::from(m.retries);
             if a.state == State::Failed {
                 failed += 1;
-                failures.push((std::cmp::Reverse(a.changed_at), id));
             }
             let end = if matches!(a.state, State::Done | State::Failed) {
                 a.changed_at
@@ -215,16 +219,16 @@ impl History {
             .collect::<Vec<_>>();
         let pause = (longest.0 > 0)
             .then(|| json!({"id":longest.1,"path":path(run,longest.1),"idle_s":longest.0}));
-        failures.sort_unstable();
-        let recent_failures: Vec<_> = failures
-            .into_iter()
+        let recent_failures: Vec<_> = self
+            .failure_ids
+            .iter()
             .take(8)
-            .map(|(at, id)| {
+            .map(|&id| {
                 let a = &run.activities[&id];
-                json!({"id":id, "at_s":at.0, "path":path(run,id), "detail":a.detail})
+                json!({"id":id, "at_s":a.changed_at, "path":path(run,id), "detail":a.detail})
             })
             .collect();
-        json!({"recent_failures":recent_failures,"stall_count":self.stalled(t).count(),"slowest":slowest,"failures":failed,"retries":retries,"stalls":stalls,"longest_pause":pause,"recent":recent})
+        json!({"failure_ids":self.failure_ids,"recent_failures":recent_failures,"stall_count":self.stalled(t).count(),"slowest":slowest,"failures":failed,"retries":retries,"stalls":stalls,"longest_pause":pause,"recent":recent})
     }
 
     pub fn summary(&self, run: &Run, t: u32) -> Option<String> {
@@ -250,6 +254,26 @@ impl History {
 #[cfg(test)]
 mod tests {
     use crate::execution::protocol::Session;
+
+    #[test]
+    fn same_second_failures_keep_finish_order_across_both_limits() {
+        let mut s = Session::new("fleet".into());
+        for i in 0..130 {
+            let start = serde_json::json!({"event":"start","id":format!("a{i}"),"label":format!("step{i}")});
+            s.feed(0, format!("{start}\n").as_bytes(), |_| {});
+        }
+        for i in (0..130).step_by(2).chain((1..130).step_by(2)) {
+            let finish =
+                serde_json::json!({"event":"finish","id":format!("a{i}"),"outcome":"failure"});
+            s.feed(1, format!("{finish}\n").as_bytes(), |_| {});
+        }
+        let report = s.history.report(&s.run, 1);
+        assert_eq!(report["failures"], 130);
+        assert_eq!(report["recent_failures"][0]["path"], "step129");
+        assert_eq!(report["recent_failures"][7]["path"], "step115");
+        assert_eq!(report["failure_ids"].as_array().unwrap().len(), 128);
+        assert_eq!(report["failure_ids"][127], 6);
+    }
 
     #[test]
     fn silence_is_not_a_stall_until_a_transfer_stops_advancing() {

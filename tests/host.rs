@@ -641,3 +641,26 @@ fn narrow_rows_keep_counts_and_tall_frames_fit_more_work() {
     let tall = clx::execution::render::frame(&session.run, 1, 100, 48, false);
     assert_eq!(tall.len(), 11);
 }
+
+#[test]
+fn inspect_prioritizes_recent_live_failures_over_a_stall() {
+    let path = std::env::temp_dir().join(format!("clx-live-failure-{}", std::process::id()));
+    let activities: Vec<_> = (2..=131)
+        .map(|id| serde_json::json!({"id":id,"state":"failed","changed_at":1,"label":"work"}))
+        .collect();
+    let live = serde_json::json!({"schema":"clx.run.v1","run":{"state":"running"},
+        "activities":activities,"report":{"failure_ids":(4..=131).rev().collect::<Vec<_>>(),"stalls":[{"id":132}]}});
+    std::fs::write(&path, format!("{live}\n")).unwrap();
+    let out = clx()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--failures", "--json"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["activities"][0]["id"], 131);
+    assert_eq!(data["activities"][127]["id"], 4);
+    assert_eq!(data["omitted"], 2);
+    assert!(data["action"].as_str().unwrap().contains("failed step"));
+}
