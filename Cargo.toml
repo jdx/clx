@@ -1,6 +1,6 @@
 [package]
 name = "clx"
-version = "4.1.0"
+version.workspace = true
 edition = "2024"
 authors = ["jdx"]
 description = "Terminal progress for Rust and nested command-line programs"
@@ -18,8 +18,11 @@ log = ["dep:log"]
 [workspace]
 members = ["clx-protocol"]
 
+[workspace.package]
+version = "4.1.0"
+
 [dependencies]
-clx-protocol = { version = "1", path = "clx-protocol" }
+clx-protocol = { version = "4", path = "clx-protocol" }
 console = "0.16"
 ctrlc = "3"
 is_ci = "1"

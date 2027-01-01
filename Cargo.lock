@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "clx-protocol"
-version = "1.0.0"
+version = "4.1.0"
 dependencies = [
  "libc",
  "serde",

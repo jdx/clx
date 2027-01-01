@@ -1,6 +1,6 @@
 [package]
 name = "clx-protocol"
-version = "1.0.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
 description = "Small CLX/1 producer for nested command-line tools"

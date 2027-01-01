@@ -15,6 +15,8 @@ workflows:
         - 'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d'
         - 'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346'
         - 'actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf'
+    '.github/workflows/new-crate.yml':
+        - 'jdx/crate-starter@74f8747fa41be565f8c939c104b48ce933f5da13'
     '.github/workflows/release-plz.yml':
         - 'jdx/communique@4d5d57e85be1c0213f86ee321747bea48c0634ea'
     '.github/workflows/start-release.yml': []
@@ -56,6 +58,11 @@ dependencies:
         commit: 'sha1-4d5d57e85be1c0213f86ee321747bea48c0634ea'
         owner_id: 216188
         repo_id: 1155542902
+    'jdx/crate-starter@74f8747fa41be565f8c939c104b48ce933f5da13':
+        ref: 'main'
+        commit: 'sha1-74f8747fa41be565f8c939c104b48ce933f5da13'
+        owner_id: 216188
+        repo_id: 1518610193
     'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
         ref: 'v5.6.2'
         commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'

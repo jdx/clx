@@ -1,0 +1,26 @@
+name: Set up clx-protocol on crates.io
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Check registration without publishing the placeholder
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  register:
+    if: github.repository == 'jdx/clx' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - uses: jdx/crate-starter@74f8747fa41be565f8c939c104b48ce933f5da13
+        with:
+          url: https://crate-starter.jdx.dev
+          name: clx-protocol
+          dry-run: ${{ inputs.dry-run }}
+          workflow: release-plz.yml
+          environment: release
