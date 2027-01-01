@@ -240,7 +240,7 @@ fn live_readers_wait_for_a_complete_sample_without_taking_the_writer_lock() {
     assert!(reader.try_wait().unwrap().is_none());
     file.try_lock().unwrap();
     file.write_all(br#"{"schema":"clx.run.v1","#).unwrap();
-    std::thread::sleep(Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(1250));
     assert!(reader.try_wait().unwrap().is_none());
     file.write_all(b"\"exit_code\":0}\n").unwrap();
     let result = reader.wait_with_output().unwrap();

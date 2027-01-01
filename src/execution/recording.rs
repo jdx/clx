@@ -80,6 +80,24 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+// No reader can observe a new recording before the writer holds the lock.
+// A hard link publishes the same locked inode without replacing any existing run.
+fn create_locked(path: &Path) -> io::Result<File> {
+    let pending = path.with_extension("pending");
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)?;
+    let published = file
+        .try_lock()
+        .map_err(io::Error::from)
+        .and_then(|()| fs::hard_link(&pending, path));
+    let _ = fs::remove_file(pending);
+    published?;
+    Ok(file)
+}
+
 pub struct Recorder {
     id: String,
     file: File,
@@ -96,12 +114,8 @@ impl Recorder {
             .unwrap_or_default()
             .as_nanos();
         let id = format!("{nanos:024x}{:08x}", std::process::id());
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory()?.join(format!("{id}.jsonl")))?;
-        file.try_lock().map_err(io::Error::from)?;
+        let path = directory()?.join(format!("{id}.jsonl"));
+        let file = create_locked(&path)?;
         if let Ok(files) = list() {
             for old in files.into_iter().skip(RETAIN) {
                 if let Ok(f) = File::open(&old)
@@ -185,5 +199,31 @@ fn scrub(value: &mut serde_json::Value, redact: fn(&str) -> String) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_recordings_are_locked_and_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.jsonl");
+        let mut writer = create_locked(&path).unwrap();
+        writer.write_all(b"first").unwrap();
+        let reader = File::open(&path).unwrap();
+        assert!(matches!(
+            reader.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(
+            create_locked(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!path.with_extension("pending").exists());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        drop(writer);
+        reader.try_lock().unwrap();
     }
 }

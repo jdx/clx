@@ -22,8 +22,8 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
 }
 
 pub fn latest(path: &Path) -> io::Result<Value> {
-    // The writer may still be acquiring its exclusive lock. A reader must
-    // never compete for it before seeing the first complete snapshot.
+    // Bound the initial read for one-shot callers. A watcher can wait
+    // longer if the writer is still alive.
     let mut file = File::open(path)?;
     for _ in 0..50 {
         if let Some(data) = last_complete(&mut file)? {
@@ -131,7 +131,7 @@ fn list(json: bool) -> io::Result<()> {
     for path in recording::list()? {
         let Ok(data) = latest(&path) else { continue };
         let id = path.file_stem().unwrap().to_string_lossy();
-        let state = if data["exit_code"].is_null() && File::open(&path)?.try_lock().is_ok() {
+        let state = if data["exit_code"].is_null() && File::open(&path)?.try_lock_shared().is_ok() {
             "interrupted".into()
         } else {
             text(&data["run"]["state"])
@@ -289,23 +289,26 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
     let mut stamp = None;
     let mut managed = false;
     loop {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let meta = file.metadata()?;
         let current = (meta.len(), meta.modified()?);
         // Recheck once the writer exits, even if it did not write a final record.
-        let writer_finished = managed && file.try_lock().is_ok();
+        let writer_finished = managed && file.try_lock_shared().is_ok();
         if stamp == Some(current) && !writer_finished {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
         let data = match latest(path) {
-            Err(e)
-                if managed
-                    && e.kind() == io::ErrorKind::UnexpectedEof
-                    && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) =>
-            {
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                match file.try_lock_shared() {
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                    // The final write may have landed between the read and the lock.
+                    Ok(()) => last_complete(&mut file)?.ok_or(e)?,
+                }
             }
             other => other?,
         };
@@ -334,11 +337,8 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
             }
             previous = Some(key);
         }
-        if managed && (writer_finished || file.try_lock().is_ok()) {
-            if latest(path)?["exit_code"].is_null() {
-                return Err(io::Error::other("recording interrupted before exit"));
-            }
-            continue;
+        if writer_finished {
+            return Err(io::Error::other("recording interrupted before exit"));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
