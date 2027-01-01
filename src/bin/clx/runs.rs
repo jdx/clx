@@ -98,6 +98,13 @@ fn entries(data: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn paths(data: &Value) -> BTreeMap<u64, String> {
+    path_components(data)
+        .into_iter()
+        .map(|(id, parts)| (id, parts.join(" → ")))
+        .collect()
+}
+
+fn path_components(data: &Value) -> BTreeMap<u64, Vec<String>> {
     let index: BTreeMap<_, _> = entries(data)
         .filter_map(|a| Some((a["id"].as_u64()?, a)))
         .collect();
@@ -117,7 +124,7 @@ fn paths(data: &Value) -> BTreeMap<u64, String> {
                 current = parent;
             }
             labels.reverse();
-            (key, labels.join(" → "))
+            (key, labels)
         })
         .collect()
 }
@@ -386,9 +393,9 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
     }
 }
 
-fn aggregates(data: &Value) -> BTreeMap<String, BTreeMap<String, u64>> {
-    let mut result = BTreeMap::<String, BTreeMap<String, u64>>::new();
-    let names = paths(data);
+fn aggregates(data: &Value) -> BTreeMap<Vec<String>, BTreeMap<String, u64>> {
+    let mut result = BTreeMap::<Vec<String>, BTreeMap<String, u64>>::new();
+    let names = path_components(data);
     for a in entries(data) {
         let Some(name) = a["id"].as_u64().and_then(|id| names.get(&id)) else {
             continue;
@@ -420,7 +427,8 @@ pub fn duration(data: &Value) -> String {
 // exceed i64, which cannot be represented by a serde_json::Value.
 #[derive(serde::Serialize)]
 struct Change<'a> {
-    path: &'a str,
+    path: String,
+    components: &'a [String],
     metric: &'a str,
     previous: Option<u64>,
     current: Option<u64>,
@@ -459,7 +467,8 @@ fn compare(current: &Path, previous: &Path, json: bool) -> io::Result<()> {
             let delta = from.zip(to).map(|(x, y)| i128::from(*y) - i128::from(*x));
             if json {
                 rows.push(Change {
-                    path: name,
+                    path: name.join(" → "),
+                    components: name,
                     metric: key,
                     previous: from.copied(),
                     current: to.copied(),
@@ -467,8 +476,19 @@ fn compare(current: &Path, previous: &Path, json: bool) -> io::Result<()> {
                 });
             } else {
                 let number = |n: Option<&u64>| n.map_or_else(|| "—".into(), u64::to_string);
+                let display = name
+                    .iter()
+                    .map(|label| {
+                        if label.contains('→') || label.contains('"') {
+                            format!("{label:?}")
+                        } else {
+                            label.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
                 println!(
-                    "{name}  {}  {} → {}  {}",
+                    "{display}  {}  {} → {}  {}",
                     text(&json!(key)),
                     number(from),
                     number(to),

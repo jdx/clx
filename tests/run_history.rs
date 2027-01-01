@@ -303,3 +303,33 @@ fn legacy_report_and_full_width_counter_delta() {
     );
     assert!(!comparison.contains(r#""metric":"elapsed_ms""#));
 }
+
+#[test]
+fn compare_keeps_literal_arrows_separate_from_parent_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for (name, flat, nested) in [("old.jsonl", 1, 9), ("new.jsonl", 4, 6)] {
+        let snapshot = serde_json::json!({
+            "schema": "clx.run.v1",
+            "activities": [
+                {"id": 1, "label": "build → compile", "metrics": {"hits": flat}},
+                {"id": 2, "label": "build"},
+                {"id": 3, "label": "compile", "parent": 2, "metrics": {"hits": nested}},
+                {"id": 4, "label": "compile", "parent": 2, "metrics": {"hits": 1}}
+            ]
+        });
+        fs::write(home.join(name), format!("{snapshot}\n")).unwrap();
+    }
+    let changes = json(home, &["compare", "new.jsonl", "old.jsonl"]);
+    let rows = changes["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(
+        |r| r["components"] == serde_json::json!(["build", "compile"])
+            && r["delta"] == -3
+            && r["current"] == 7
+    ));
+    assert!(
+        rows.iter()
+            .any(|r| r["components"] == serde_json::json!(["build → compile"]) && r["delta"] == 3)
+    );
+}

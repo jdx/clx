@@ -71,7 +71,9 @@ advisory. Watching a process never answers its prompts.
 
 `replay` prints changes between recorded samples. Add `--json` for the
 original snapshots. `compare` matches activity paths and sums repeated
-occurrences of each path. Times are inclusive, so overlapping tasks can
+occurrences of each path. JSON changes include the individual labels in
+`components` so a label containing an arrow stays distinct from a nested path.
+Times are inclusive, so overlapping tasks can
 add up to more than the run duration. A missing counter is distinct from zero.
 
 History is off by default. It stores public activity labels, details, counts,
