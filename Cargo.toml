@@ -37,7 +37,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
+signal-hook = "0.4"
 nix = { version = "0.32", features = ["signal", "user"] }
 
 [dev-dependencies]
