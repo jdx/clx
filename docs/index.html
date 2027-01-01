@@ -179,8 +179,9 @@ fn main() {
 <h2>CI and agents</h2>
 <p>The CLI detects coding agents even when they allocate a terminal. Force append-only output with <code>--format ci</code> or choose fewer updates with <code>--format agent</code>. For structured output, give clx a new file and keep stdout available for results.</p>
 <pre data-lang="Shell"><code>clx run --format agent -- ./ci.sh
-clx run --format jsonl --events run.jsonl -- ./ci.sh</code></pre>
-<p>Snapshots distinguish a dependency wait from a request for user input. The last snapshot includes the command exit code.</p>
+clx run --format jsonl --events run.jsonl -- ./ci.sh
+clx inspect run.jsonl --json</code></pre>
+<p>Run <code>clx inspect run.jsonl</code> in another shell while the command runs. You can see which tasks need input, which are waiting for another task, and whether a transfer has gone 15 seconds without receiving bytes. The final snapshot includes the exit code, slowest operations, retries and failures. Snapshots include public progress messages and leave command output on its original streams.</p>
 <p>Keep stdout available for command results. When a log collector or coding agent captures the terminal, choose text output before starting jobs. Some collectors allocate a pseudo-terminal, so a TTY check alone can miss them.</p>
 <pre data-lang="Rust"><code>use clx::progress::{set_output, ProgressOutput};
 

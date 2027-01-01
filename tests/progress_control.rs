@@ -4,10 +4,14 @@
 //! interval configuration, and output mode switching.
 
 use clx::progress::{
-    ProgressJobBuilder, ProgressOutput, ProgressStatus, flush, interval, is_paused, output, pause,
-    resume, set_interval, set_output, stop, stop_clear, with_terminal_lock,
+    ProgressJobBuilder, ProgressOutput, ProgressStatus, active_jobs, clear_jobs, flush, interval,
+    is_paused, job_count, output, pause, resume, set_interval, set_output, stop, stop_clear,
+    with_terminal_lock,
 };
 use std::time::Duration;
+
+// Every test in this binary controls the same process-wide renderer.
+static CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Set up text mode for testing (no terminal interaction needed)
 fn setup() {
@@ -16,6 +20,7 @@ fn setup() {
 
 #[test]
 fn test_pause_resume() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -41,6 +46,7 @@ fn test_pause_resume() {
 
 #[test]
 fn test_multiple_pause_resume() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -65,6 +71,7 @@ fn test_multiple_pause_resume() {
 
 #[test]
 fn test_stop() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -79,6 +86,7 @@ fn test_stop() {
 
 #[test]
 fn test_stop_clear() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -94,6 +102,7 @@ fn test_stop_clear() {
 
 #[test]
 fn test_flush() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -112,6 +121,7 @@ fn test_flush() {
 
 #[test]
 fn test_interval_configuration() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     // Save original interval
     let original = interval();
 
@@ -130,6 +140,7 @@ fn test_interval_configuration() {
 
 #[test]
 fn test_output_mode_switching() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     // Save original mode (may be Text if another test set it)
     let original = output();
 
@@ -151,6 +162,7 @@ fn test_output_mode_switching() {
 
 #[test]
 fn test_text_mode_output() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     set_output(ProgressOutput::Text);
 
     let job = ProgressJobBuilder::new()
@@ -169,6 +181,7 @@ fn test_text_mode_output() {
 
 #[test]
 fn test_text_mode_with_body_text() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     set_output(ProgressOutput::Text);
 
     let job = ProgressJobBuilder::new()
@@ -185,6 +198,7 @@ fn test_text_mode_with_body_text() {
 
 #[test]
 fn test_println_during_progress() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -201,6 +215,7 @@ fn test_println_during_progress() {
 
 #[test]
 fn test_println_empty_string() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -215,6 +230,7 @@ fn test_println_empty_string() {
 
 #[test]
 fn test_with_terminal_lock_return_value() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     // Test that with_terminal_lock returns the closure's value
     let result = with_terminal_lock(|| 42);
     assert_eq!(result, 42);
@@ -228,6 +244,7 @@ fn test_with_terminal_lock_return_value() {
 
 #[test]
 fn test_with_terminal_lock_during_progress() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -246,6 +263,7 @@ fn test_with_terminal_lock_during_progress() {
 
 #[test]
 fn test_pause_during_updates() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -274,6 +292,7 @@ fn test_pause_during_updates() {
 
 #[test]
 fn test_ui_mode_basic() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     // Note: UI mode will skip actual terminal operations in test environment
     // since there's no terminal attached, but it should not error
     set_output(ProgressOutput::UI);
@@ -288,6 +307,7 @@ fn test_ui_mode_basic() {
 
 #[test]
 fn test_interval_affects_refresh() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     // Set a longer interval
@@ -308,6 +328,7 @@ fn test_interval_affects_refresh() {
 
 #[test]
 fn test_control_with_children() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let parent = ProgressJobBuilder::new().prop("message", "Parent").start();
@@ -330,6 +351,7 @@ fn test_control_with_children() {
 
 #[test]
 fn test_flush_after_pause_resume() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -348,6 +370,7 @@ fn test_flush_after_pause_resume() {
 
 #[test]
 fn test_stop_while_paused() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -366,6 +389,7 @@ fn test_stop_while_paused() {
 
 #[test]
 fn test_stop_clear_while_paused() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     setup();
 
     let job = ProgressJobBuilder::new()
@@ -380,4 +404,43 @@ fn test_stop_clear_while_paused() {
 
     // Restore pause state for other tests
     resume();
+}
+
+#[test]
+fn test_job_count_and_active_jobs() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    setup();
+    clear_jobs();
+    let initial_count = job_count();
+    let initial_active = active_jobs();
+
+    let job = ProgressJobBuilder::new().prop("message", "test").start();
+
+    assert_eq!(job_count(), initial_count + 1);
+    assert_eq!(active_jobs(), initial_active + 1);
+
+    job.set_status(ProgressStatus::Done);
+    assert_eq!(job_count(), initial_count + 1);
+    assert_eq!(active_jobs(), initial_active);
+
+    job.remove();
+    assert_eq!(job_count(), initial_count);
+}
+
+#[test]
+fn test_clear_jobs() {
+    let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    setup();
+    clear_jobs();
+    let _j1 = ProgressJobBuilder::new().prop("message", "a").start();
+    let _j2 = ProgressJobBuilder::new().prop("message", "b").start();
+    assert!(job_count() >= 2);
+
+    clear_jobs();
+    assert_eq!(job_count(), 0);
+
+    // A subsequent job starts fresh
+    let _j3 = ProgressJobBuilder::new().prop("message", "c").start();
+    assert_eq!(job_count(), 1);
+    clear_jobs();
 }

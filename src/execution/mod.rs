@@ -122,10 +122,13 @@ impl Run {
         }
         self.sequence += 1;
     }
-    /// Report a known root total, or the count of the only top-level
-    /// activity. Parallel jobs may use different units, so never add them.
+    /// Report a live root total or the only top-level activity's live count.
+    /// Finished counts are historical, and parallel units may differ.
     pub fn percent(&self) -> Option<u8> {
         let root = self.root();
+        if matches!(root.state, State::Done | State::Failed) {
+            return None;
+        }
         let count = if let Some(count) = &root.count {
             count
         } else {
@@ -134,7 +137,7 @@ impl Run {
                 .values()
                 .filter(|a| a.parent == Some(root.id));
             let first = top.next()?;
-            if top.next().is_some() {
+            if top.next().is_some() || matches!(first.state, State::Done | State::Failed) {
                 return None;
             }
             first.count.as_ref()?
@@ -184,6 +187,8 @@ impl Run {
             .unwrap_or(root)
     }
 }
+#[cfg(unix)]
+mod history;
 #[cfg(unix)]
 pub mod protocol;
 

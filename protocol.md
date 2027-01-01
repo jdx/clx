@@ -128,3 +128,24 @@ code, including 126 or 127 when a command could not launch. Previous snapshots h
 An activity still running at that point did not report completion.
 Neither file includes command output. Applications must keep secrets out
 of labels, messages and units.
+
+The host writes a heartbeat after five seconds without a change. The
+optional `report` object contains up to three slowest leaf activities,
+activity failure and retry counts, active stalls (up to 32 with a separate
+`stall_count`), the longest pause, and the last 12 public milestones.
+Durations are whole seconds since the start of this run. A retry is a
+`message` with the exact text `retrying`. Use `clx retry ID` from a shell.
+
+A running transfer with unit `bytes` and a known, unfinished total is
+stalled after 15 seconds without movement. Repeated samples and messages
+leave that timer alone. A larger byte count for the same total records
+recovery. Reset the counter when changing operations. A stall never cancels
+a worker or sets `requires_human`. Only an explicit `blocked` record can
+request human input.
+
+Use `clx inspect FILE --json` to read the latest complete snapshot. It
+returns up to 32 unfinished or failed activities, prioritizing blockers
+and failures, and an `omitted` count. Plain `clx inspect FILE` formats
+the same information for reading. Inspection reads at most the last
+32 MiB and exits successfully if the snapshot was readable. Use
+`exit_code` for the worker result.

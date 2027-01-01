@@ -13,6 +13,7 @@ const HELP: &str = "clx — one progress display for a process tree
 
 Usage
   clx run [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
+  clx inspect FILE [--json]
   clx demo <fleet|install|build|check> [--at SECONDS] [--speed FACTOR] [--format MODE] [--rex]
 
 Report progress from a child
@@ -23,6 +24,7 @@ Report progress from a child
   clx waiting ID DEPENDENCY
   clx blocked ID auth|permission|question
   clx resume ID
+  clx retry ID
   clx reset ID
   clx finish ID [success|failure]
 
@@ -76,10 +78,11 @@ fn run() -> io::Result<u8> {
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
+        Some("inspect") => return commands::inspect(env::args_os().skip(2)),
         Some("run") => return commands::run(env::args_os().skip(2).collect()),
         Some(
             "start" | "progress" | "advance" | "message" | "finish" | "waiting" | "blocked"
-            | "reset" | "resume",
+            | "retry" | "reset" | "resume",
         ) => {
             return commands::helper(
                 env::args_os()

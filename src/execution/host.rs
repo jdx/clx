@@ -210,6 +210,8 @@ struct Display {
     animation: usize,
     partial: bool,
     printed: u64,
+    notice_revision: u64,
+    snapshot_seq: u64,
     tick: u32,
     focus: Option<(u32, State)>,
     rex: bool,
@@ -265,13 +267,16 @@ impl Display {
     }
     fn snapshot(&mut self, session: &Session, t: u32, exit: Option<u8>, log: &mut Option<File>) {
         let run = &session.run;
-        let revision = run.sequence + session.rejected;
-        if self.printed == revision && exit.is_none() {
+        let revision = run.sequence + session.rejected + session.history.revision;
+        if self.printed == revision && exit.is_none() && t.saturating_sub(self.tick) < 5 {
             return;
         }
         self.printed = revision;
+        self.tick = t;
         let mut data = render::live_snapshot(run, t);
-        data["seq"] = serde_json::json!(revision);
+        data["report"] = session.history.report(run, t);
+        self.snapshot_seq += 1;
+        data["seq"] = serde_json::json!(self.snapshot_seq);
         data["exit_code"] = serde_json::json!(exit);
         data["rejected"] = serde_json::json!(session.rejected);
         if let Some(file) = log
@@ -337,17 +342,30 @@ impl Display {
             let _ = writeln!(io::stderr());
             self.partial = false;
         }
+        let extra = if finished {
+            session.history.summary(run, t)
+        } else {
+            session.history.notice(run, t)
+        };
         if format == Format::Terminal {
             self.metadata(run, finished);
             let (height, width) = console::Term::stderr().size();
-            let rows = render::frame_at(
+            let mut rows = render::frame_at(
                 run,
                 t,
                 self.animation,
                 width.into(),
-                height.into(),
+                usize::from(height).saturating_sub(usize::from(extra.is_some())),
                 console::colors_enabled_stderr(),
             );
+            if let Some(line) = extra
+                && rows.len() + 1 < usize::from(height)
+            {
+                rows.push(
+                    console::truncate_str(&line, usize::from(width.saturating_sub(1)), "…")
+                        .into_owned(),
+                );
+            }
             self.animation = self.animation.wrapping_add(1);
             let _ = write!(
                 io::stderr(),
@@ -363,12 +381,17 @@ impl Display {
         let focus = run.focus();
         let state = (focus.id, focus.state);
         if finished
+            || self.notice_revision != session.history.revision
             || Some(state) != self.focus
             || self.printed == 0
             || (t - self.tick >= if format == Format::Agent { 30 } else { 5 }
                 && self.printed != run.sequence)
         {
             let _ = writeln!(io::stderr(), "{}", render::plain(run, t));
+            if let Some(line) = extra {
+                let _ = writeln!(io::stderr(), "{line}");
+            }
+            self.notice_revision = session.history.revision;
             self.printed = run.sequence;
             self.tick = t;
             self.focus = Some(state);
@@ -746,9 +769,11 @@ fn execute(
             });
         }
         if let Some(status) = result {
+            session.history.tick(t);
             break status;
         }
         if elapsed >= next && monitor.cancellation().is_none() {
+            session.history.tick(t);
             if format == Format::Jsonl {
                 display.snapshot(&session, t, None, &mut log);
             } else {

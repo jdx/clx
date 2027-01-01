@@ -36,6 +36,10 @@ pub fn helper(args: Vec<String>) -> io::Result<u8> {
                 label,
             }
         }
+        "retry" => Record::Message {
+            id: next()?,
+            message: "retrying".into(),
+        },
         "reset" => Record::Reset { id: next()? },
         "resume" => Record::Resume { id: next()? },
         "waiting" => Record::Waiting {
@@ -152,4 +156,145 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
         host = host.events(path);
     }
     host.run(command)
+}
+
+/// Inspect a live or finished snapshot file without consuming the worker's
+/// streams. A writer may be between the payload and its terminating newline.
+pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = args
+        .next()
+        .ok_or_else(|| invalid("expected snapshot file"))?;
+    let json = match args.next().as_deref().and_then(OsStr::to_str) {
+        None => false,
+        Some("--json") => true,
+        _ => return Err(invalid("usage: clx inspect FILE [--json]")),
+    };
+    if args.next().is_some() {
+        return Err(invalid("unexpected argument"));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let end = file.seek(SeekFrom::End(0))?;
+    let start = end.saturating_sub(32 * 1024 * 1024);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.take(end - start).read_to_end(&mut tail)?;
+    let line = tail
+        .rsplit(|b| *b == b'\n')
+        .nth(1)
+        .ok_or_else(|| invalid("no complete snapshot yet"))?;
+    let mut data: serde_json::Value =
+        serde_json::from_slice(line).map_err(|_| invalid("invalid snapshot"))?;
+    if data["schema"] != "clx.run.v1" {
+        return Err(invalid("expected --format jsonl snapshots"));
+    }
+    let focus = data["focus_id"].as_u64();
+    let stalls = data["report"]["stalls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["id"].as_u64())
+        .collect::<std::collections::HashSet<_>>();
+    if let Some(items) = data["activities"].as_array_mut() {
+        // Keep failures, blockers and the focused operation ahead of routine work.
+        items.retain(|a| a["state"] != "done");
+        items.sort_by_key(|a| match a["state"].as_str() {
+            Some("blocked") => 0,
+            Some("failed") => 1,
+            _ if a["id"]
+                .as_u64()
+                .is_some_and(|id| Some(id) == focus || stalls.contains(&id)) =>
+            {
+                2
+            }
+            Some("waiting") => 3,
+            _ => 4,
+        });
+        let omitted = items.len().saturating_sub(32);
+        items.truncate(32);
+        data["omitted"] = serde_json::json!(omitted);
+    }
+    if json {
+        println!("{data}");
+    } else {
+        let run = &data["run"];
+        let label = |v: &serde_json::Value| {
+            v.as_str()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        };
+        println!(
+            "{}s  {}  {}",
+            data["elapsed_s"],
+            label(&run["state"]),
+            label(&run["label"])
+        );
+        if !data["exit_code"].is_null() {
+            println!("exit {}", data["exit_code"]);
+        }
+        if data["requires_human"] == true {
+            println!("Human input required");
+        }
+        for a in data["activities"].as_array().into_iter().flatten() {
+            let detail = match a["state"].as_str() {
+                Some("waiting") => format!("waiting on #{}", a["on"]),
+                Some("blocked") => format!("needs {}", label(&a["kind"])),
+                _ => label(&a["detail"]),
+            };
+            let count = &a["count"];
+            let amount = if count.is_object() {
+                format!(
+                    " {}/{} {}",
+                    count["done"],
+                    count["total"],
+                    label(&count["unit"])
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "#{} {} {}{amount} {}",
+                a["id"],
+                label(&a["state"]),
+                label(&a["label"]),
+                detail
+            );
+        }
+        for stall in data["report"]["stalls"].as_array().into_iter().flatten() {
+            println!(
+                "#{} {} no bytes received for {}s · {} waiting",
+                stall["id"],
+                label(&stall["path"]),
+                stall["idle_s"],
+                stall["waiting"]
+            );
+        }
+        if data["omitted"].as_u64().unwrap_or_default() > 0 {
+            println!("{} more activities", data["omitted"]);
+        }
+        for key in ["retries", "failures"] {
+            if data["report"][key].as_u64().unwrap_or_default() > 0 {
+                println!("{key} {}", data["report"][key]);
+            }
+        }
+        let pause = &data["report"]["longest_pause"];
+        if let Some(idle) = pause["idle_s"].as_u64() {
+            println!("Longest pause  {}  {idle}s idle", label(&pause["path"]));
+        }
+        for a in data["report"]["slowest"].as_array().into_iter().flatten() {
+            println!("{}s  {}", a["elapsed_s"], label(&a["path"]));
+        }
+        for a in data["report"]["recent"].as_array().into_iter().flatten() {
+            println!(
+                "{}s #{} {}  {}",
+                a["at_s"],
+                a["id"],
+                label(&a["path"]),
+                label(&a["message"])
+            );
+        }
+    }
+    Ok(0)
 }
