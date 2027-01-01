@@ -198,7 +198,10 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let child_failed = data["activities"]
         .as_array()
         .is_some_and(|items| items.iter().any(|a| a["state"] == "failed"));
-    let action = if data["requires_human"] == true {
+    // A successful command may deliberately tolerate a failed optional job.
+    let action = if data["exit_code"] == 0 || data["run"]["state"] == "done" {
+        None
+    } else if data["requires_human"] == true {
         Some("Ask the operator to resolve the blocked activity")
     } else if child_failed
         || data["exit_code"].as_i64().is_some_and(|n| n != 0)

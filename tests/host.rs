@@ -664,3 +664,21 @@ fn inspect_prioritizes_recent_live_failures_over_a_stall() {
     assert_eq!(data["omitted"], 2);
     assert!(data["action"].as_str().unwrap().contains("failed step"));
 }
+
+#[test]
+fn successful_run_keeps_optional_failures_without_retry_advice() {
+    let path = std::env::temp_dir().join(format!("clx-optional-{}", std::process::id()));
+    let snapshot = serde_json::json!({"schema":"clx.run.v1","run":{"state":"done"},"exit_code":0,
+        "activities":[{"id":2,"state":"failed","changed_at":1,"label":"optional check"}]});
+    std::fs::write(&path, format!("{snapshot}\n")).unwrap();
+    let out = clx()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--failures", "--json"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["activities"][0]["path"], "optional check");
+    assert!(data["action"].is_null());
+}
