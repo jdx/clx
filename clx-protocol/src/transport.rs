@@ -82,6 +82,24 @@ fn write(task: &Write) -> io::Result<()> {
     }
 }
 
+fn complete_write(mut task: Write) {
+    // The rendezvous fails if the caller timed out while the pipe was full.
+    // A start delivered that late has no owner left to finish it.
+    if let Err(mpsc::SendError(Ok(()))) = task.ack.send(write(&task))
+        && let Ok(event) = serde_json::from_slice::<serde_json::Value>(&task.line)
+        && event["event"] == "start"
+        && let Some(id) = event["id"].as_str().filter(|id| valid_id(id))
+    {
+        task.line = serde_json::json!({
+            "event":"finish", "id":id, "outcome":"failure", "result":Completion::Cancelled,
+        })
+        .to_string()
+        .into_bytes();
+        task.line.push(b'\n');
+        let _ = write(&task);
+    }
+}
+
 /// Never change O_NONBLOCK on an inherited open file description. One
 /// writer preserves atomic ordering. A stalled observer costs at most one
 /// bounded wait per concurrent caller, then delivery is disabled.
@@ -111,7 +129,7 @@ impl Writer {
                         }
                     }
                     for task in rx {
-                        let _ = task.ack.send(write(&task));
+                        complete_write(task);
                     }
                 })
                 .ok()?;
@@ -125,7 +143,7 @@ impl Writer {
         }
         // SAFETY: fcntl returned an owned descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let (ack, rx) = mpsc::sync_channel(1);
+        let (ack, rx) = mpsc::sync_channel(0);
         if tx.try_send(Write { fd, line, ack }).is_err() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -226,6 +244,35 @@ impl Drop for Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_start_is_cancelled_if_the_caller_has_timed_out() {
+        use std::io::Read;
+        let (mut reader, writer) = io::pipe().unwrap();
+        let (ack, rx) = mpsc::sync_channel(0);
+        drop(rx);
+        complete_write(Write {
+            fd: writer.into(),
+            line: br#"{"event":"start","id":"late","label":"work"}
+"#
+            .to_vec(),
+            ack,
+        });
+        let mut data = String::new();
+        reader.read_to_string(&mut data).unwrap();
+        let events: Vec<serde_json::Value> = data
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event"], "start");
+        assert_eq!(
+            events[1],
+            serde_json::json!({
+                "event":"finish","id":"late","outcome":"failure","result":"cancelled",
+            })
+        );
+    }
+
     #[test]
     fn full_pipe_cannot_block_the_command_or_change_shared_flags() {
         use std::time::Instant;

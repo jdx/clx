@@ -122,23 +122,33 @@ fn paths(data: &Value) -> BTreeMap<u64, String> {
         .collect()
 }
 
+fn elapsed_ms(a: &Value) -> Option<u64> {
+    a["elapsed_ms"]
+        .as_u64()
+        .or_else(|| a["elapsed_s"].as_u64().map(|s| s.saturating_mul(1000)))
+}
+
 pub fn slowest(data: &Value, n: usize) -> Vec<Value> {
     let paths = paths(data);
     let mut rows: Vec<_> = entries(data)
-        .filter(|a| a["elapsed_s"].is_u64())
+        .filter(|a| elapsed_ms(a).is_some())
         .map(|a| {
             let path = paths.get(&a["id"].as_u64().unwrap_or_default());
             json!({"id": a["id"],"path":path,"elapsed_s":a["elapsed_s"],
                 "elapsed_ms":a["elapsed_ms"], "metrics":a["metrics"],"state":a["state"]})
         })
         .collect();
-    rows.sort_by_key(|a| {
-        std::cmp::Reverse(
-            a["elapsed_ms"]
-                .as_u64()
-                .unwrap_or_else(|| a["elapsed_s"].as_u64().unwrap().saturating_mul(1000)),
-        )
-    });
+    if rows.is_empty() {
+        // Early v1 snapshots only stored timings in the pre-ranked report.
+        return data["report"]["slowest"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(n)
+            .cloned()
+            .collect();
+    }
+    rows.sort_by_key(|a| std::cmp::Reverse(elapsed_ms(a)));
     rows.truncate(n);
     rows
 }
@@ -389,12 +399,7 @@ fn aggregates(data: &Value) -> BTreeMap<String, BTreeMap<String, u64>> {
             .into_iter()
             .flatten()
             .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?)))
-            .chain([(
-                "elapsed_ms".to_owned(),
-                a["elapsed_ms"]
-                    .as_u64()
-                    .unwrap_or_else(|| a["elapsed_s"].as_u64().unwrap_or(0).saturating_mul(1000)),
-            )])
+            .chain(elapsed_ms(a).map(|ms| ("elapsed_ms".to_owned(), ms)))
         {
             let value = row.entry(key).or_default();
             *value = value.saturating_add(n);
@@ -411,16 +416,36 @@ pub fn duration(data: &Value) -> String {
     }
 }
 
+// Serialize directly to the JSON stream. A negative counter delta can
+// exceed i64, which cannot be represented by a serde_json::Value.
+#[derive(serde::Serialize)]
+struct Change<'a> {
+    path: &'a str,
+    metric: &'a str,
+    previous: Option<u64>,
+    current: Option<u64>,
+    delta: Option<i128>,
+}
+
+#[derive(serde::Serialize)]
+struct Comparison<'a> {
+    previous_s: &'a Value,
+    current_s: &'a Value,
+    previous_ms: &'a Value,
+    current_ms: &'a Value,
+    changes: Vec<Change<'a>>,
+}
+
 fn compare(current: &Path, previous: &Path, json: bool) -> io::Result<()> {
     let (cur, prev) = (latest(current)?, latest(previous)?);
     let (a, b) = (aggregates(&cur), aggregates(&prev));
     let mut rows = vec![];
+    let empty = BTreeMap::new();
     for name in a
         .keys()
         .chain(b.keys())
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let empty = BTreeMap::new();
         let (new, old) = (a.get(name).unwrap_or(&empty), b.get(name).unwrap_or(&empty));
         for key in new
             .keys()
@@ -433,10 +458,13 @@ fn compare(current: &Path, previous: &Path, json: bool) -> io::Result<()> {
             }
             let delta = from.zip(to).map(|(x, y)| i128::from(*y) - i128::from(*x));
             if json {
-                rows.push(json!({
-                    "path": name, "metric": key, "previous": from, "current": to,
-                    "delta": delta.and_then(serde_json::Number::from_i128)
-                }));
+                rows.push(Change {
+                    path: name,
+                    metric: key,
+                    previous: from.copied(),
+                    current: to.copied(),
+                    delta,
+                });
             } else {
                 let number = |n: Option<&u64>| n.map_or_else(|| "—".into(), u64::to_string);
                 println!(
@@ -452,11 +480,13 @@ fn compare(current: &Path, previous: &Path, json: bool) -> io::Result<()> {
     if json {
         println!(
             "{}",
-            json!({
-                "previous_s": prev["elapsed_s"], "current_s": cur["elapsed_s"],
-                "previous_ms": prev["elapsed_ms"], "current_ms": cur["elapsed_ms"],
-                "changes": rows,
-            })
+            serde_json::to_string(&Comparison {
+                previous_s: &prev["elapsed_s"],
+                current_s: &cur["elapsed_s"],
+                previous_ms: &prev["elapsed_ms"],
+                current_ms: &cur["elapsed_ms"],
+                changes: rows,
+            })?
         )
     } else {
         println!("Total  {} → {}", duration(&prev), duration(&cur))
@@ -500,6 +530,9 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
     if command == "ls" {
         list(json)?;
         return Ok(0);
+    }
+    if command == "compare" && targets.len() == 1 && targets[0] == Path::new("--previous") {
+        targets.insert(0, PathBuf::from("--last"));
     }
     let resolve = |idx, default: &str| {
         recording::resolve(

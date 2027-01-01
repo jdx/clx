@@ -65,6 +65,7 @@ fn nested_snapshots_keep_metrics_outcomes_and_public_data_only() {
     assert_eq!(data["report"]["measurements"][0]["result"], "cached");
     assert_eq!(data["report"]["measurements"][0]["metrics"]["hits"], 9);
     let changes = json(home, &["compare", "--last", "--previous"]);
+    assert_eq!(json(home, &["compare", "--previous"]), changes);
     assert!(
         changes["changes"]
             .as_array()
@@ -271,4 +272,34 @@ fn waiting_target_changes_are_visible_in_replay() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("waiting for #2 compile"), "{text}");
     assert!(text.contains("waiting for #3 lint"), "{text}");
+}
+
+#[test]
+fn legacy_report_and_full_width_counter_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for (name, hits) in [("old.jsonl", u64::MAX), ("new.jsonl", 0)] {
+        let snapshot = serde_json::json!({
+            "schema": "clx.run.v1",
+            "activities": [{"id": 1, "label": "build", "metrics": {"hits": hits}}],
+            "report": {"slowest": [{"path":"build","elapsed_s":8},{"path":"lint","elapsed_s":1}]}
+        });
+        fs::write(home.join(name), format!("{snapshot}\n")).unwrap();
+    }
+    let snapshot = json(home, &["inspect", "old.jsonl", "--slowest", "1"]);
+    assert_eq!(
+        snapshot["report"]["slowest"],
+        serde_json::json!([{"path":"build","elapsed_s":8}])
+    );
+    let output = cli(home)
+        .args(["compare", "new.jsonl", "old.jsonl", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let comparison = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        comparison.contains(r#""delta":-18446744073709551615"#),
+        "{comparison}"
+    );
+    assert!(!comparison.contains(r#""metric":"elapsed_ms""#));
 }
