@@ -185,6 +185,8 @@ impl Run {
     }
 }
 #[cfg(unix)]
+mod history;
+#[cfg(unix)]
 pub mod protocol;
 
 #[cfg(unix)]

@@ -32,6 +32,9 @@ clx run -- sh -ec '
 
 Try `--format agent` for short progress reports or
 `--format jsonl --events run.jsonl` for machine-readable snapshots.
+Run `clx inspect run.jsonl` during a job or after it ends to see blockers,
+stalled transfers, recent milestones and the slowest operations.
+Add `--json` for a compact response suitable for an agent.
 The [execution guide](execution.md) covers embedding a host and joining
 it from Rust. See [CLX/1](protocol.md) to implement a worker without
 installing a library, or [migrating to v4](v4.md) to upgrade from clx 3.

@@ -475,3 +475,61 @@ fn suspending_a_pipeline_stops_its_worker_until_resume() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), "resumed");
     assert!(host.wait().unwrap().success());
 }
+
+#[test]
+fn inspect_ignores_partial_tail_and_keeps_command_output_private() {
+    let file = std::env::temp_dir().join(format!("clx-inspect-{}", std::process::id()));
+    let out=clx().args(["run","--format","jsonl","--events"]).arg(&file)
+        .args(["--","sh","-c",r#""$CLX" start --id job Worker; "$CLX" retry job; echo secret >&2; "$CLX" finish job failure; exit 7"#])
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    use std::io::Write;
+    std::fs::File::options()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    let out = clx()
+        .arg("inspect")
+        .arg(&file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["exit_code"], 7);
+    assert_eq!(report["report"]["retries"], 1);
+    assert_eq!(report["report"]["failures"], 1);
+    assert!(!report.to_string().contains("secret"));
+}
+
+#[test]
+fn inspect_keeps_blockers_when_the_run_has_many_jobs() {
+    let file = std::env::temp_dir().join(format!("clx-many-{}", std::process::id()));
+    let mut activities = (2..=50)
+        .map(|id| serde_json::json!({"id":id,"state":"running"}))
+        .collect::<Vec<_>>();
+    activities.push(serde_json::json!({"id":51,"state":"blocked","kind":"auth"}));
+    activities.push(serde_json::json!({"id":52,"state":"done"}));
+    let live = serde_json::json!({"schema":"clx.run.v1","activities":activities,
+        "requires_human":true,"exit_code":null,"focus_id":51,
+        "report":{"stalls":[{"id":50,"idle_s":20}]}});
+    std::fs::write(&file, format!("{live}\n")).unwrap();
+    let out = clx()
+        .arg("inspect")
+        .arg(&file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let jobs = data["activities"].as_array().unwrap();
+    assert_eq!(jobs.len(), 32);
+    assert_eq!(data["omitted"], 18);
+    assert_eq!(data["requires_human"], true);
+    assert_eq!(jobs[0]["id"], 51);
+    assert_eq!(jobs[1]["id"], 50);
+}

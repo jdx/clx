@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 pub struct Session {
     pub run: Run,
+    pub(super) history: super::history::History,
     ids: HashMap<String, u32>,
     line: Vec<u8>,
     pub rejected: u64,
@@ -23,6 +24,7 @@ impl Session {
         );
         Self {
             run,
+            history: Default::default(),
             ids: HashMap::from([(ROOT.into(), 1)]),
             line: Vec::new(),
             rejected: 0,
@@ -103,6 +105,7 @@ impl Session {
                     },
                 );
             }
+            self.history.observe(&self.run, local, t, record);
             return Some(());
         }
         let key = match record {
@@ -164,7 +167,8 @@ impl Session {
                 } else {
                     State::Failed
                 };
-                count = None;
+                // Preserve the last measured count in the final snapshot.
+                // Only Reset discards it, and finishing never fabricates 100%.
             }
             _ => return None,
         }
@@ -177,6 +181,7 @@ impl Session {
                 count,
             },
         );
+        self.history.observe(&self.run, id, t, record);
         Some(())
     }
 }

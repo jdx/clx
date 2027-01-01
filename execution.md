@@ -58,6 +58,30 @@ for scripts that call it. Scripts using the wire format directly need no
 install. A helper process cannot change the surrounding shell environment,
 so export `CLX_PARENT_ID=build` for children or use `--parent build` on start.
 
+## Inspect a running command
+
+Keep the command's output separate from a private snapshot file. This
+example simulates an interrupted download, a waiting package and a health
+check. It sleeps for 17 seconds and never contacts another machine.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+run_dir=$(mktemp -d)
+clx run --format jsonl --events "$run_dir/run.jsonl" -- sh examples/fleet.sh &
+worker=$!
+sleep 16
+clx inspect "$run_dir/run.jsonl"
+wait "$worker"
+clx inspect "$run_dir/run.jsonl" --json
+```
+
+At 16 seconds, look for the byte count, idle time and waiting activity.
+The final report shows the retry, the longest pause and the time spent
+on each slow operation. Timing includes time spent waiting. The most recent
+public milestones survive even when their activities leave the display.
+Only put information in labels and messages that you would share in a log.
+See [live snapshots](protocol.md#live-snapshots) for the fields.
+
 ## Connect a Rust CLI
 
 Use a path dependency on this checkout or add `clx = "4"` after release. On Unix call

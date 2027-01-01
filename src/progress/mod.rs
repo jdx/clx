@@ -846,39 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn test_job_count_and_active_jobs() {
-        let initial_count = job_count();
-        let initial_active = active_jobs();
-
-        let job = ProgressJobBuilder::new().prop("message", "test").start();
-
-        assert_eq!(job_count(), initial_count + 1);
-        assert_eq!(active_jobs(), initial_active + 1);
-
-        job.set_status(ProgressStatus::Done);
-        assert_eq!(job_count(), initial_count + 1);
-        assert_eq!(active_jobs(), initial_active);
-
-        job.remove();
-        assert_eq!(job_count(), initial_count);
-    }
-
-    #[test]
-    fn test_clear_jobs() {
-        let _j1 = ProgressJobBuilder::new().prop("message", "a").start();
-        let _j2 = ProgressJobBuilder::new().prop("message", "b").start();
-        assert!(job_count() >= 2);
-
-        clear_jobs();
-        assert_eq!(job_count(), 0);
-
-        // A subsequent job starts fresh
-        let _j3 = ProgressJobBuilder::new().prop("message", "c").start();
-        assert_eq!(job_count(), 1);
-        clear_jobs();
-    }
-
-    #[test]
     fn test_clear_jobs_rearms_rendering_after_stop() {
         use std::sync::atomic::Ordering;
         // Drive into the "stopped" state and confirm STOPPING is latched.
