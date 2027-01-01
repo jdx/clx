@@ -190,6 +190,16 @@ clx run --format jsonl --events run.jsonl -- ./ci.sh
 clx inspect run.jsonl --json</code></pre>
 <p>To expand only the failed steps, use <code>clx inspect run.jsonl --failures</code> on the <a href="https://github.com/jdx/clx">main branch</a>. Add <code>--json</code> for activity paths, the last public progress messages and a suggested next action.</p>
 <p>Run <code>clx inspect run.jsonl</code> in another shell while the command runs. You can see which tasks need input, which are waiting for another task, and whether a transfer has gone 15 seconds without receiving bytes. The final snapshot includes the exit code, slowest operations, retries and failures. Snapshots include public progress messages and leave command output on its original streams.</p>
+<h3>Run history on Unix</h3>
+<p>On the main branch, add <code>--history</code> to keep private snapshots for this directory. In another shell, use <code>watch</code> to wait for a blocked step, a failure or the end of the run. Add <code>--json</code> to read the reason and the command’s exit code.</p>
+<pre data-lang="Shell"><code>clx run --history -- ./ci.sh
+clx ls
+clx watch --last --until blocked,failed,finished --json
+clx inspect --last --slowest 5
+clx replay --last
+# After two runs
+clx compare --last --previous</code></pre>
+<p>History is opt-in. Use only public labels, messages and counter names. See <a href="https://github.com/jdx/clx/blob/main/execution.md#keep-and-inspect-a-run">recording and retention</a> for storage limits and how to select a run by ID.</p>
 <p>Keep stdout available for command results. When a log collector or coding agent captures the terminal, choose text output before starting jobs. Some collectors allocate a pseudo-terminal, so a TTY check alone can miss them.</p>
 <pre data-lang="Rust"><code>use clx::progress::{set_output, ProgressOutput};
 

@@ -73,6 +73,7 @@ jobs:
       pull-requests: read
     uses: jdx/communique/.github/workflows/shared-crates.yml@4d5d57e85be1c0213f86ee321747bea48c0634ea # v1.18.2
     with:
+      packages: clx-protocol clx
       branch: ${{ inputs.branch }}
       commit: ${{ needs.plan.outputs.commit }}
       tag: ${{ needs.plan.outputs.tag }}

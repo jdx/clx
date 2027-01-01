@@ -191,6 +191,8 @@ impl Run {
 mod history;
 #[cfg(unix)]
 pub mod protocol;
+#[cfg(unix)]
+pub mod recording;
 
 #[cfg(unix)]
 mod host;

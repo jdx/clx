@@ -1,0 +1,43 @@
+//! CLX/1 records and bounded Unix pipe delivery. Only send public metadata.
+use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+mod transport;
+#[cfg(unix)]
+pub use transport::*;
+
+pub const VERSION: &str = "1";
+pub const MAX_RECORD: usize = 512; // portable PIPE_BUF, including LF
+pub const ROOT: &str = "root";
+
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+/// Public aggregate counters. Names must be short identifiers, never user data.
+pub type Metrics = std::collections::BTreeMap<String, u64>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completion {
+    Success,
+    Failure,
+    Cached,
+    Skipped,
+    Cancelled,
+}
+
+impl Completion {
+    pub fn is_success(self) -> bool {
+        matches!(self, Self::Success | Self::Cached | Self::Skipped)
+    }
+}
+
+pub fn valid_metrics(metrics: &Metrics) -> bool {
+    metrics.len() <= 12
+        && metrics
+            .keys()
+            .all(|k| k != "elapsed_ms" && k.len() <= 32 && valid_id(k))
+}

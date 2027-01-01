@@ -9,6 +9,10 @@ const RECENT: usize = 12;
 #[derive(Default)]
 struct Timing {
     start: u32,
+    start_ms: u64,
+    end_ms: Option<u64>,
+    metrics: clx_protocol::Metrics,
+    result: Option<clx_protocol::Completion>,
     bytes: Option<(u64, u64)>,
     last_byte: u32,
     stalled: bool,
@@ -24,6 +28,7 @@ pub(super) struct History {
     failure_ids: VecDeque<u32>,
     recent: VecDeque<(u32, u32, String)>,
     pub revision: u64,
+    pub time_ms: u64,
     notice: Option<(u32, String)>,
 }
 
@@ -60,6 +65,39 @@ fn waiting_count(run: &Run, id: u32) -> usize {
 }
 
 impl History {
+    pub fn extend(&mut self, id: u32, frame: &super::protocol::Frame) {
+        let timing = self.timing.get_mut(&id).unwrap();
+        if !frame.metrics.is_empty() || matches!(frame.record, Record::Reset { .. }) {
+            timing.metrics.clone_from(&frame.metrics);
+        }
+        if matches!(frame.record, Record::Finish { .. }) {
+            timing.end_ms = Some(self.time_ms);
+        }
+        timing.result = frame.result;
+    }
+
+    pub fn annotate(&self, item: &mut Value, t: u32) {
+        let Some(m) = self.timing.get(&(item["id"].as_u64().unwrap() as u32)) else {
+            return;
+        };
+        let end = if matches!(item["state"].as_str(), Some("done" | "failed")) {
+            item["changed_at"].as_u64().unwrap() as u32
+        } else {
+            t
+        };
+        item["elapsed_s"] = end.saturating_sub(m.start).into();
+        let end_ms = m
+            .end_ms
+            .unwrap_or_else(|| self.time_ms.max(u64::from(t) * 1000));
+        item["elapsed_ms"] = end_ms.saturating_sub(m.start_ms).into();
+        if !m.metrics.is_empty() {
+            item["metrics"] = json!(m.metrics);
+        }
+        if let Some(result) = m.result {
+            item["result"] = json!(result);
+        }
+    }
+
     fn note(&mut self, at: u32, id: u32, text: &str) {
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -77,6 +115,7 @@ impl History {
                 id,
                 Timing {
                     start: t,
+                    start_ms: self.time_ms,
                     leaf: true,
                     ..Timing::default()
                 },

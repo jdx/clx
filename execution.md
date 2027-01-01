@@ -34,6 +34,59 @@ The event path must be new. It contains accepted worker records, including
 their public labels and messages. No command output is recorded. See
 [CLX/1](protocol.md) for pipe inheritance, producer examples and limits.
 
+## Keep and inspect a run
+
+On Unix, use `--history` for one run or set `CLX_HISTORY=1` for a host
+that supports recording. The outermost host owns the recording. A nested
+command joins the existing tree and inherits its `CLX_RUN_ID`.
+
+```sh
+clx run --history -- ./examples/ci.sh
+clx ls
+clx inspect --last --slowest 5
+clx replay --last
+# After a second run in this directory
+clx compare --last --previous
+```
+
+With mise's recording support, try `CLX_HISTORY=1 mise run lint`.
+Use the `clx_run_id` in `mise tasks history lint --json` to select the
+right run even when another task starts. From the same working directory,
+replace `--last` with the ID. The read commands also accept a path to a
+`--format jsonl` snapshot file. A raw worker event file has a different format.
+
+For a running command, an agent can wait in a second shell.
+
+```sh
+clx watch --last --until blocked,failed,stalled,finished --json
+clx inspect --last --failures --json
+```
+
+`watch` follows the selected run, even if a newer one starts. Without
+`--until`, it prints changes in the focused activity. With conditions it
+prints one matching snapshot and returns. A final snapshot always ends the
+wait. Check `exit_code` for the command result. A failed step may be optional.
+Only an explicit blocker sets `requires_human`. The suggested `action` is
+advisory. Watching a process never answers its prompts.
+
+`replay` prints changes between recorded samples. Add `--json` for the
+original snapshots. `compare` matches activity paths and sums repeated
+occurrences of each path. JSON changes include the individual labels in
+`components` so a label containing an arrow stays distinct from a nested path.
+Times are inclusive, so overlapping tasks can
+add up to more than the run duration. A missing counter is distinct from zero.
+
+History is off by default. It stores public activity labels, details, counts,
+metrics, timings and the exit status. The recorder leaves command arguments,
+environment variables, stdout and stderr out of the recording. Keep secrets
+out of every public field, including metric names. The default location is
+`$XDG_STATE_HOME/clx` or `~/.local/state/clx`. Set `CLX_HISTORY_DIR` to an
+absolute directory to override it. Each working directory gets a private
+subdirectory. Files use mode 0600. Starting a run prunes older files beyond
+the latest 20, skipping active writers. At 8 MiB the writer starts over with
+a fresh snapshot marked `truncated`. Replay then covers only the retained
+part of the run.
+
 ## Instrument a shell script
 
 Put the built executable on PATH and run the script under `clx run`.
@@ -234,12 +287,12 @@ a run, and `src/execution/render.rs` selects and formats the visible work. `src/
 owns the replay clock and output streams. The fixtures model Aube and jdix
 behavior locally. Neither application is a dependency. The live host in `src/execution/host.rs` validates
 incoming events through `src/execution/protocol.rs` before feeding the same renderer.
-There is no SSH transport, automatic history or live approval handler yet.
+Hosts such as mise can relay validated records over SSH. CLX itself only reads the local pipe.
 
 ```sh
 cargo fmt --check
-cargo test --all-targets
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 The tests replay frames through a VT100 emulator at 40, 80 and 120 columns,

@@ -20,7 +20,10 @@ sets a new default parent for its children, and reuses the original pipe.
 
 Send one UTF-8 JSON object followed by LF **in one write**, at most 512
 bytes including LF. That limit keeps concurrent writes atomic on POSIX
-pipes. Keep labels short and report coarse updates. A full pipe can block.
+pipes. Keep labels short and report coarse updates. A blocking write can stall on a full pipe.
+The Rust transport uses one writer thread and a queue of 64 records.
+It waits up to 50 ms for acknowledgement before disabling further delivery
+in that process. A full queue drops the update with a `WouldBlock` error.
 Treat a closed pipe as the end of observation. Do not delay application
 shutdown to flush progress. The host finishes when its direct child exits
 and drains pending data without waiting for every inherited writer to close.
@@ -64,11 +67,53 @@ and drains pending data without waiting for every inherited writer to close.
   out of records. All cooperating processes share the same channel.
   IDs provide structure, not authentication. Use only public status text.
 
+## Counters and completion details
+
+Attach aggregate counters to a message. Send absolute values with each
+sample. The latest nonempty map replaces the previous map, and `reset`
+clears it. Use up to 12 unsigned 64-bit values with identifier keys up to
+32 bytes long. The key `elapsed_ms` is reserved for host timing.
+
+```jsonl
+{"event":"message","id":"build","message":"Cache","metrics":{"hits":48,"misses":2}}
+{"event":"finish","id":"build","outcome":"success","result":"cached"}
+```
+
+The equivalent helpers are `clx metrics build Cache hits=48 misses=2` and
+`clx finish build cached`. The optional `result` must agree with `outcome`.
+Use `success`, `skipped` or `cached` with a successful outcome. Use `failure`
+or `cancelled` with a failure outcome. Older hosts can display the message
+and outcome while ignoring the additional fields.
+
 ## Producers
 
 [Python](examples/checks.py) uses `os.write`, [Node](examples/assets.mjs)
 uses `writeSync`, [Bash](examples/ci.sh) calls the CLI helpers, and
 [Rust](examples/worker.rs) uses the clx job adapter. For low-level records, use `clx::progress::pipe::send`.
+
+For a Rust worker without a renderer, use the `clx-protocol` crate
+(Rust 1.95+, Unix). The activity is absent when the process runs standalone.
+
+```rust
+use clx_protocol::{Activity, Completion};
+use std::process::Command;
+
+let job = Activity::start("Compile");
+let mut child = Command::new("cargo");
+child.arg("check");
+if let Some(env) = job.as_ref().and_then(Activity::child_env) {
+    child.envs(env);
+}
+let status = child.status()?;
+if let Some(job) = job {
+    job.finish(if status.success() { Completion::Success } else { Completion::Failure });
+}
+```
+
+Dropping an unfinished activity reports cancellation. A running public
+`clx::progress::ProgressJob` also provides `child_env()` and
+`activity_metrics(message, metrics)`. Pass the environment to each child
+separately so concurrent commands keep their own parents.
 
 A runtime may close extra descriptors when launching a child. Environment
 variables alone are insufficient. For Python on Unix, explicitly pass

@@ -6,19 +6,19 @@
 //! [`super::ProgressJobBuilder::activity`] emit progress. Diagnostics still
 //! go to stderr. See the protocol in the repository for the wire format.
 use super::{ProgressJob, ProgressStatus};
-use nix::libc;
+pub use clx_protocol::{Activity as Worker, Completion, Metrics, child_env};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, io,
+    io,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
-pub const VERSION: &str = "1";
-pub const MAX_RECORD: usize = 512; // portable PIPE_BUF, including LF
-pub const ROOT: &str = "root";
+pub const VERSION: &str = clx_protocol::VERSION;
+pub const MAX_RECORD: usize = clx_protocol::MAX_RECORD;
+pub const ROOT: &str = clx_protocol::ROOT;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Record {
     Start {
@@ -70,81 +70,87 @@ fn one() -> u64 {
     1
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Success,
     Failure,
 }
 
+impl From<Completion> for Outcome {
+    fn from(result: Completion) -> Self {
+        if result.is_success() {
+            Self::Success
+        } else {
+            Self::Failure
+        }
+    }
+}
+
 pub fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    clx_protocol::valid_id(id)
 }
 
-/// An absent or incompatible host makes instrumentation a no-op.
 pub fn descriptor() -> Option<i32> {
-    if env::var("CLX_PROTOCOL_VERSION").ok()?.as_str() != VERSION {
-        return None;
-    }
-    let fd = env::var("CLX_PROGRESS_FD").ok()?.parse::<i32>().ok()?;
-    if fd < 3 {
-        return None;
-    }
-    // Do not treat a stale descriptor that now points to a regular file as a host.
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat writes the supplied stat buffer on success.
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: fstat initialized the buffer on success.
-    let mode = unsafe { stat.assume_init() }.st_mode;
-    // SAFETY: F_GETFL takes no pointer, and fails for closed descriptors.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    (mode & libc::S_IFMT == libc::S_IFIFO
-        && flags >= 0
-        && flags & libc::O_ACCMODE == libc::O_WRONLY)
-        .then_some(fd)
+    clx_protocol::descriptor()
 }
 
-/// Default parent activity passed by the task runner.
 pub fn parent() -> String {
-    env::var("CLX_PARENT_ID").unwrap_or_else(|_| ROOT.into())
+    clx_protocol::parent()
 }
 
-/// Write one bounded JSON line in a single system call. A missing or closed
-/// host is a no-op. Use this only with a cooperating parent that drains the
-/// pipe, as a full blocking pipe will delay the producer.
+/// Send a single CLX/1 record. A missing or closed host is a no-op.
 pub fn send(record: &Record) -> io::Result<()> {
-    let Some(fd) = descriptor() else {
-        return Ok(());
-    };
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    if line.len() > MAX_RECORD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CLX record exceeds 512 bytes",
-        ));
+    clx_protocol::send(record)
+}
+
+/// Extensions ride on ordinary messages and finishes so a CLX/1 host
+/// without metrics support can still show the summary and outcome.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Frame {
+    #[serde(flatten)]
+    pub record: Record,
+    #[serde(default, skip_serializing_if = "Metrics::is_empty")]
+    pub metrics: Metrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Completion>,
+}
+
+impl Frame {
+    pub fn message(id: &str, message: &str, metrics: Metrics) -> Self {
+        Self {
+            record: Record::Message {
+                id: id.into(),
+                message: message.into(),
+            },
+            metrics,
+            result: None,
+        }
     }
-    loop {
-        // SAFETY: no ownership of the inherited fd is taken. One write keeps
-        // independent producers from interleaving records.
-        let n = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
-        if n == line.len() as isize {
-            return Ok(());
+    pub fn finish(id: &str, result: Completion) -> Self {
+        Self {
+            record: Record::Finish {
+                id: id.into(),
+                outcome: result.into(),
+            },
+            metrics: Metrics::new(),
+            result: Some(result),
         }
-        if n >= 0 {
-            return Err(io::ErrorKind::WriteZero.into());
+    }
+    pub fn valid(&self) -> bool {
+        clx_protocol::valid_metrics(&self.metrics)
+            && (self.metrics.is_empty() || matches!(self.record, Record::Message { .. }))
+            && self.result.is_none_or(
+                |r| matches!(&self.record, Record::Finish { outcome, .. } if *outcome == Outcome::from(r)),
+            )
+    }
+}
+impl Frame {
+    pub fn send(&self) -> io::Result<()> {
+        if !self.valid() {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::BrokenPipe => return Ok(()),
-            _ => return Err(error),
-        }
+        clx_protocol::send(self)
     }
 }
 
@@ -254,6 +260,12 @@ impl Activity {
         result
     }
 
+    pub(super) fn public_id(&self, job: &ProgressJob) -> Option<String> {
+        self.report(job, None, false);
+        let phase = self.phase.lock().unwrap();
+        matches!(*phase, Phase::Started { .. } | Phase::Ancestor).then(|| job_id(job))
+    }
+
     // Serialize just this job's notifications. Never hold the global job
     // list, terminal lock or a counter lock while writing to a pipe.
     pub(super) fn report(&self, job: &ProgressJob, message: Option<&str>, removed: bool) {
@@ -349,5 +361,22 @@ mod tests {
         last.at = Instant::now() - Duration::from_millis(100);
         assert!(last.changed(11, 1000, false));
         assert!(!last.changed(10, 1000, true));
+    }
+    #[test]
+    fn extensions_are_valid_legacy_records() {
+        for result in [
+            Completion::Skipped,
+            Completion::Cached,
+            Completion::Cancelled,
+        ] {
+            let bytes = serde_json::to_vec(&Frame::finish("step", result)).unwrap();
+            assert!(
+                matches!(serde_json::from_slice::<Record>(&bytes).unwrap(),Record::Finish{outcome,..} if outcome == Outcome::from(result))
+            );
+        }
+        let mut frame = Frame::message("worker", "cached", [("hits".into(), 2)].into());
+        assert!(frame.valid());
+        frame.metrics.insert("private name".into(), 1);
+        assert!(!frame.valid());
     }
 }

@@ -33,13 +33,37 @@ impl Session {
 
     /// Never buffer an unbounded partial line. Recover at the next newline.
     pub fn feed(&mut self, at: u32, bytes: &[u8], mut accepted: impl FnMut(&Record)) {
+        self.feed_frames(std::time::Duration::from_secs(at.into()), bytes, |frame| {
+            accepted(&frame.record)
+        });
+    }
+
+    /// Like feed, but preserve optional CLX/1 fields when relaying or recording.
+    pub fn feed_frames(
+        &mut self,
+        elapsed: std::time::Duration,
+        bytes: &[u8],
+        mut accepted: impl FnMut(&Frame),
+    ) {
+        let at = elapsed.as_secs() as u32;
+        self.history.time_ms = elapsed.as_millis() as u64;
         for &byte in bytes {
             if byte == b'\n' {
-                let parsed = serde_json::from_slice::<Record>(&self.line).ok();
+                let parsed = serde_json::from_slice::<Frame>(&self.line).ok();
                 if self.line.len() < MAX_RECORD
                     && let Some(record) = parsed
-                    && self.apply(at, &record).is_some()
+                    && record.valid()
+                    && self.apply(at, &record.record).is_some()
                 {
+                    let key = match &record.record {
+                        Record::Message { id, .. }
+                        | Record::Finish { id, .. }
+                        | Record::Reset { id } => Some(id),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        self.history.extend(self.ids[key], &record);
+                    }
                     accepted(&record);
                 } else {
                     self.rejected += 1;
@@ -49,6 +73,24 @@ impl Session {
                 self.line.push(byte);
             }
         }
+    }
+
+    /// Advance the observation clock even when a worker has stopped writing.
+    pub fn tick(&mut self, elapsed: std::time::Duration) {
+        self.history.time_ms = elapsed.as_millis() as u64;
+        self.history.tick(elapsed.as_secs() as u32);
+    }
+
+    /// Snapshot all public activity data, including completed work.
+    pub fn snapshot(&self, t: u32) -> serde_json::Value {
+        let mut data = super::render::live_snapshot(&self.run, t);
+        data["elapsed_ms"] = self.history.time_ms.max(u64::from(t) * 1000).into();
+        data["report"] = self.history.report(&self.run, t);
+        data["rejected"] = self.rejected.into();
+        for item in data["activities"].as_array_mut().unwrap() {
+            self.history.annotate(item, t);
+        }
+        data
     }
 
     fn active(&self, key: &str) -> Option<u32> {
