@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0](https://github.com/jdx/clx/compare/v4.0.0...v4.1.0) - 2027-01-01
+
+### Added
+
+- Surface stalled transfers and inspect live runs ([#208](https://github.com/jdx/clx/pull/208))
+
 ## [4.0.0](https://github.com/jdx/clx/compare/v3.0.7...v4.0.0) - 2026-12-31
 
 ### Before you upgrade
