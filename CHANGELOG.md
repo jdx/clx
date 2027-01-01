@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0](https://github.com/jdx/clx/compare/v4.1.0...v4.2.0) - 2027-01-01
+
+### Added
+
+- watch, replay and compare nested command runs ([#211](https://github.com/jdx/clx/pull/211))
+- Inspect failed activities and replay terminal sessions in the guide ([#210](https://github.com/jdx/clx/pull/210))
+
 ## [4.1.0](https://github.com/jdx/clx/compare/v4.0.0...v4.1.0) - 2027-01-01
 
 ### Added
