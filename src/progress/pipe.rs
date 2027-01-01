@@ -6,15 +6,153 @@
 //! [`super::ProgressJobBuilder::activity`] emit progress. Diagnostics still
 //! go to stderr. See the protocol in the repository for the wire format.
 use super::{ProgressJob, ProgressStatus};
-pub use clx_protocol::{Activity as Worker, Completion, Frame, Metrics, child_env};
-pub use clx_protocol::{
-    MAX_RECORD, Outcome, ROOT, Record, VERSION, descriptor, parent, send, valid_id,
-};
+pub use clx_protocol::{Activity as Worker, Completion, Metrics, child_env};
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+pub const VERSION: &str = clx_protocol::VERSION;
+pub const MAX_RECORD: usize = clx_protocol::MAX_RECORD;
+pub const ROOT: &str = clx_protocol::ROOT;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Record {
+    Start {
+        id: String,
+        #[serde(default)]
+        parent: Option<String>,
+        label: String,
+        #[serde(default)]
+        total: Option<u64>,
+        #[serde(default)]
+        unit: Option<String>,
+    },
+    Progress {
+        id: String,
+        done: u64,
+        total: u64,
+        #[serde(default)]
+        unit: Option<String>,
+    },
+    Waiting {
+        id: String,
+        on: String,
+    },
+    Blocked {
+        id: String,
+        kind: crate::execution::Blocker,
+    },
+    Resume {
+        id: String,
+    },
+    Reset {
+        id: String,
+    },
+    Advance {
+        id: String,
+        #[serde(default = "one")]
+        by: u64,
+    },
+    Message {
+        id: String,
+        message: String,
+    },
+    Finish {
+        id: String,
+        outcome: Outcome,
+    },
+}
+fn one() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Success,
+    Failure,
+}
+
+impl From<Completion> for Outcome {
+    fn from(result: Completion) -> Self {
+        if result.is_success() {
+            Self::Success
+        } else {
+            Self::Failure
+        }
+    }
+}
+
+pub fn valid_id(id: &str) -> bool {
+    clx_protocol::valid_id(id)
+}
+
+pub fn descriptor() -> Option<i32> {
+    clx_protocol::descriptor()
+}
+
+pub fn parent() -> String {
+    clx_protocol::parent()
+}
+
+/// Send a single CLX/1 record. A missing or closed host is a no-op.
+pub fn send(record: &Record) -> io::Result<()> {
+    clx_protocol::send(record)
+}
+
+/// Extensions ride on ordinary messages and finishes so a CLX/1 host
+/// without metrics support can still show the summary and outcome.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Frame {
+    #[serde(flatten)]
+    pub record: Record,
+    #[serde(default, skip_serializing_if = "Metrics::is_empty")]
+    pub metrics: Metrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Completion>,
+}
+
+impl Frame {
+    pub fn message(id: &str, message: &str, metrics: Metrics) -> Self {
+        Self {
+            record: Record::Message {
+                id: id.into(),
+                message: message.into(),
+            },
+            metrics,
+            result: None,
+        }
+    }
+    pub fn finish(id: &str, result: Completion) -> Self {
+        Self {
+            record: Record::Finish {
+                id: id.into(),
+                outcome: result.into(),
+            },
+            metrics: Metrics::new(),
+            result: Some(result),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        clx_protocol::valid_metrics(&self.metrics)
+            && (self.metrics.is_empty() || matches!(self.record, Record::Message { .. }))
+            && self.result.is_none_or(
+                |r| matches!(&self.record, Record::Finish { outcome, .. } if *outcome == Outcome::from(r)),
+            )
+    }
+}
+impl Frame {
+    pub fn send(&self) -> io::Result<()> {
+        if !self.valid() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        clx_protocol::send(self)
+    }
+}
 
 static HOST: OnceLock<String> = OnceLock::new();
 
@@ -223,5 +361,22 @@ mod tests {
         last.at = Instant::now() - Duration::from_millis(100);
         assert!(last.changed(11, 1000, false));
         assert!(!last.changed(10, 1000, true));
+    }
+    #[test]
+    fn extensions_are_valid_legacy_records() {
+        for result in [
+            Completion::Skipped,
+            Completion::Cached,
+            Completion::Cancelled,
+        ] {
+            let bytes = serde_json::to_vec(&Frame::finish("step", result)).unwrap();
+            assert!(
+                matches!(serde_json::from_slice::<Record>(&bytes).unwrap(),Record::Finish{outcome,..} if outcome == Outcome::from(result))
+            );
+        }
+        let mut frame = Frame::message("worker", "cached", [("hits".into(), 2)].into());
+        assert!(frame.valid());
+        frame.metrics.insert("private name".into(), 1);
+        assert!(!frame.valid());
     }
 }

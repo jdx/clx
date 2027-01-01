@@ -139,7 +139,9 @@ impl Writer {
     }
 }
 
-fn publish(value: &impl serde::Serialize) -> io::Result<()> {
+/// Send a typed CLX/1 record in a single bounded write. Callers supplying
+/// their own serializable types are responsible for the wire schema.
+pub fn send(value: &impl serde::Serialize) -> io::Result<()> {
     static WRITER: Writer = Writer {
         tx: OnceLock::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
@@ -157,18 +159,6 @@ fn publish(value: &impl serde::Serialize) -> io::Result<()> {
     }
     WRITER.deliver(fd, line)
 }
-pub fn send(record: &Record) -> io::Result<()> {
-    publish(record)
-}
-impl Frame {
-    pub fn send(&self) -> io::Result<()> {
-        if !self.valid() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        publish(self)
-    }
-}
-
 /// An activity with an invocation-unique ID. Dropping an unfinished activity
 /// records cancellation. No renderer or signal handling is installed.
 #[derive(Debug)]
@@ -190,13 +180,9 @@ impl Activity {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        send(&Record::Start {
-            id: id.clone(),
-            label: label.into(),
-            parent: Some(parent),
-            unit: None,
-            total: None,
-        })
+        send(&serde_json::json!({
+            "event": "start", "id": id, "parent": parent, "label": label,
+        }))
         .ok()?;
         Some(Self {
             id,
@@ -207,17 +193,32 @@ impl Activity {
         child_env(&self.id)
     }
     pub fn report(&self, message: &str, metrics: Metrics) -> io::Result<()> {
-        Frame::message(&self.id, message, metrics).send()
+        if !valid_metrics(&metrics) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        send(&serde_json::json!({
+            "event": "message", "id": self.id, "message": message, "metrics": metrics,
+        }))
+    }
+    fn complete(&self, result: Completion) {
+        let outcome = if result.is_success() {
+            "success"
+        } else {
+            "failure"
+        };
+        let _ = send(&serde_json::json!({
+            "event": "finish", "id": self.id, "outcome": outcome, "result": result,
+        }));
     }
     pub fn finish(mut self, result: Completion) {
         self.finished = true;
-        let _ = Frame::finish(&self.id, result).send();
+        self.complete(result);
     }
 }
 impl Drop for Activity {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = Frame::finish(&self.id, Completion::Cancelled).send();
+            self.complete(Completion::Cancelled);
         }
     }
 }
@@ -247,22 +248,5 @@ mod tests {
             0
         );
         drop(reader);
-    }
-    #[test]
-    fn extensions_are_valid_legacy_records() {
-        for result in [
-            Completion::Skipped,
-            Completion::Cached,
-            Completion::Cancelled,
-        ] {
-            let bytes = serde_json::to_vec(&Frame::finish("step", result)).unwrap();
-            assert!(
-                matches!(serde_json::from_slice::<Record>(&bytes).unwrap(),Record::Finish{outcome,..} if outcome==result.outcome())
-            );
-        }
-        let mut frame = Frame::message("worker", "cached", [("hits".into(), 2)].into());
-        assert!(frame.valid());
-        frame.metrics.insert("private name".into(), 1);
-        assert!(!frame.valid());
     }
 }

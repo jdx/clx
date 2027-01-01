@@ -22,7 +22,24 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
 }
 
 pub fn latest(path: &Path) -> io::Result<Value> {
+    // A managed writer holds the lock across creation and rotation. Give
+    // short-lived readers a bounded wait for the first complete sample.
     let mut file = File::open(path)?;
+    for _ in 0..50 {
+        if let Some(data) = last_complete(&mut file)? {
+            return Ok(data);
+        }
+        if file.try_lock().is_ok() {
+            // The last write could have landed just before we got the lock.
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    last_complete(&mut file)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no complete snapshot yet"))
+}
+
+fn last_complete(file: &mut File) -> io::Result<Option<Value>> {
     let end = file.seek(SeekFrom::End(0))?;
     // Most samples fit in a single read. Ignore the unfinished last line,
     // then grow only until we have a complete preceding snapshot.
@@ -32,15 +49,18 @@ pub fn latest(path: &Path) -> io::Result<Value> {
         let start = end.saturating_sub(size);
         file.seek(SeekFrom::Start(start))?;
         tail.clear();
-        (&mut file).take(end - start).read_to_end(&mut tail)?;
+        file.by_ref().take(end - start).read_to_end(&mut tail)?;
         let mut lines = tail.rsplit(|b| *b == b'\n');
         lines.next();
         if let Some(line) = lines.next()
             && (start == 0 || lines.next().is_some())
         {
-            return parse(line);
+            return parse(line).map(Some);
         }
-        if start == 0 || size >= MAX {
+        if start == 0 {
+            return Ok(None);
+        }
+        if size >= MAX {
             return Err(invalid("no complete snapshot within 32 MiB"));
         }
         size *= 2;
@@ -248,6 +268,7 @@ fn replay(path: &Path, json: bool) -> io::Result<()> {
             let mut row = a.clone();
             row["elapsed_s"] = data["elapsed_s"].clone();
             row["activity"] = json!(names.get(&id));
+            row["reason"] = a["kind"].clone();
             if a["result"].is_string() {
                 row["state"] = a["result"].clone()
             }
@@ -276,12 +297,22 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
         let meta = file.metadata()?;
         let current = (meta.len(), meta.modified()?);
         // Recheck once the writer exits, even if it did not write a final record.
-        if stamp == Some(current) && !(managed && file.try_lock().is_ok()) {
+        let writer_finished = managed && file.try_lock().is_ok();
+        if stamp == Some(current) && !writer_finished {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
+        let data = match latest(path) {
+            Err(e)
+                if e.kind() == io::ErrorKind::UnexpectedEof
+                    && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            other => other?,
+        };
         stamp = Some(current);
-        let data = latest(path)?;
         managed = data["run_id"].is_string();
         if last.as_ref() != Some(&data["seq"]) || last == Some(Value::Null) {
             last = Some(data["seq"].clone());
@@ -306,7 +337,7 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
             }
             previous = Some(key);
         }
-        if managed && file.try_lock().is_ok() {
+        if managed && (writer_finished || file.try_lock().is_ok()) {
             if latest(path)?["exit_code"].is_null() {
                 return Err(io::Error::other("recording interrupted before exit"));
             }

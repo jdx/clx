@@ -135,6 +135,8 @@ fn watch_returns_on_real_block_and_does_not_answer_the_prompt() {
     assert_eq!(row["requires_human"], true);
     assert!(row["action"].as_str().unwrap().contains("operator"));
     assert!(child.try_wait().unwrap().is_none());
+    let replay = cli(home).args(["replay", "--last"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("needs permission"));
     fs::write(home.join("approved"), "").unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(7));
     let row = json(home, &["watch", "--until", "finished"]);
@@ -220,4 +222,26 @@ fn invalid_extensions_do_not_advance_state_or_destroy_good_samples() {
     let snapshot = session.snapshot(1);
     assert!(snapshot["activities"][0]["metrics"].is_null());
     assert_eq!(snapshot["activities"][0]["result"], "skipped");
+}
+
+#[test]
+fn live_readers_wait_for_a_complete_sample_while_the_writer_holds_the_lock() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut file = fs::File::create(home.join("live.jsonl")).unwrap();
+    file.try_lock().unwrap();
+    file.write_all(br#"{"schema":"clx.run.v1","#).unwrap();
+    let mut reader = cli(home)
+        .args(["watch", "live.jsonl", "--until", "finished", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(reader.try_wait().unwrap().is_none());
+    file.write_all(b"\"exit_code\":0}\n").unwrap();
+    let result = reader.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(data["exit_code"], 0);
 }

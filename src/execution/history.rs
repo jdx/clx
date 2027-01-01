@@ -65,7 +65,7 @@ fn waiting_count(run: &Run, id: u32) -> usize {
 }
 
 impl History {
-    pub fn extend(&mut self, id: u32, frame: &clx_protocol::Frame) {
+    pub fn extend(&mut self, id: u32, frame: &super::protocol::Frame) {
         let timing = self.timing.get_mut(&id).unwrap();
         if !frame.metrics.is_empty() || matches!(frame.record, Record::Reset { .. }) {
             timing.metrics.clone_from(&frame.metrics);

@@ -15,7 +15,7 @@
 //!
 //! A task runner with its own event loop can feed CLX/1 bytes into
 //! `protocol::Session` and render the resulting [`Run`] itself.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod demo;
@@ -31,7 +31,13 @@ pub enum State {
     Failed,
 }
 
-pub use clx_protocol::Blocker;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocker {
+    Auth,
+    Permission,
+    Question,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Count {
