@@ -115,7 +115,7 @@ fn number(value: &str) -> io::Result<u64> {
 pub fn run(args: Vec<OsString>) -> io::Result<u8> {
     let mut args = args.into_iter();
     let mut format = Format::detect();
-    let mut rex = false;
+    let mut rex = std::env::var("CLX_REX").as_deref() == Ok("1");
     let mut events = None;
     loop {
         match args.next().as_deref().and_then(OsStr::to_str) {
@@ -165,13 +165,13 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let path = args
         .next()
         .ok_or_else(|| invalid("expected snapshot file"))?;
-    let json = match args.next().as_deref().and_then(OsStr::to_str) {
-        None => false,
-        Some("--json") => true,
-        _ => return Err(invalid("usage: clx inspect FILE [--json]")),
-    };
-    if args.next().is_some() {
-        return Err(invalid("unexpected argument"));
+    let (mut json, mut failures) = (false, false);
+    for arg in args {
+        match arg.to_str() {
+            Some("--json") if !json => json = true,
+            Some("--failures") if !failures => failures = true,
+            _ => return Err(invalid("usage: clx inspect FILE [--failures] [--json]")),
+        }
     }
     let mut file = std::fs::File::open(path)?;
     let end = file.seek(SeekFrom::End(0))?;
@@ -195,23 +195,39 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         .flatten()
         .filter_map(|item| item["id"].as_u64())
         .collect::<std::collections::HashSet<_>>();
+    let action = if data["requires_human"] == true {
+        Some("Ask the operator to resolve the blocked activity")
+    } else if data["exit_code"].as_i64().is_some_and(|n| n != 0) || data["run"]["state"] == "failed"
+    {
+        Some("Check the failed step and the command's stderr before retrying")
+    } else if data["exit_code"].is_null() && !stalls.is_empty() {
+        Some("Inspect the stalled transfer and its waiting tasks")
+    } else {
+        None
+    };
+    data["action"] = serde_json::json!(action);
     if let Some(items) = data["activities"].as_array_mut() {
-        // Keep failures, blockers and the focused operation ahead of routine work.
-        items.retain(|a| a["state"] != "done");
-        items.sort_by_key(|a| match a["state"].as_str() {
-            Some("blocked") => 0,
-            Some("failed") => 1,
-            _ if a["id"]
-                .as_u64()
-                .is_some_and(|id| Some(id) == focus || stalls.contains(&id)) =>
-            {
-                2
-            }
-            Some("waiting") => 3,
-            _ => 4,
-        });
-        let omitted = items.len().saturating_sub(32);
-        items.truncate(32);
+        if failures {
+            expand_failures(items);
+        } else {
+            // Keep blockers and the focused operation ahead of routine work.
+            items.retain(|a| a["state"] != "done");
+            items.sort_by_key(|a| match a["state"].as_str() {
+                Some("blocked") => 0,
+                Some("failed") => 1,
+                _ if a["id"]
+                    .as_u64()
+                    .is_some_and(|id| Some(id) == focus || stalls.contains(&id)) =>
+                {
+                    2
+                }
+                Some("waiting") => 3,
+                _ => 4,
+            });
+        }
+        let limit = if failures { MAX_FAILURES } else { 32 };
+        let omitted = items.len().saturating_sub(limit);
+        items.truncate(limit);
         data["omitted"] = serde_json::json!(omitted);
     }
     if json {
@@ -237,6 +253,9 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         if data["requires_human"] == true {
             println!("Human input required");
         }
+        if let Some(action) = action {
+            println!("Next  {action}");
+        }
         for a in data["activities"].as_array().into_iter().flatten() {
             let detail = match a["state"].as_str() {
                 Some("waiting") => format!("waiting on #{}", a["on"]),
@@ -258,9 +277,18 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 "#{} {} {}{amount} {}",
                 a["id"],
                 label(&a["state"]),
-                label(&a["label"]),
+                label(if failures { &a["path"] } else { &a["label"] }),
                 detail
             );
+        }
+        if failures {
+            if data["activities"].as_array().is_none_or(Vec::is_empty) {
+                println!("No failed activities reported");
+            }
+            if let Some(n @ 1..) = data["omitted"].as_u64() {
+                println!("{n} older failures omitted");
+            }
+            return Ok(0);
         }
         for stall in data["report"]["stalls"].as_array().into_iter().flatten() {
             println!(
@@ -297,4 +325,50 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
     }
     Ok(0)
+}
+
+// A recording can come from another machine. Do not follow cycles or
+// duplicate unbounded amounts of parent text in a malformed file.
+const MAX_FAILURES: usize = 128;
+
+fn expand_failures(items: &mut Vec<serde_json::Value>) {
+    // Derive paths before discarding successful ancestors. This also works
+    // with older recordings that lack report.recent_failures.
+    items.sort_by_key(|a| std::cmp::Reverse(a["changed_at"].as_u64()));
+    let by_id: std::collections::HashMap<_, _> = items
+        .iter()
+        .filter_map(|a| Some((a["id"].as_u64()?, a)))
+        .collect();
+    let mut paths = Vec::new();
+    for a in items
+        .iter()
+        .filter(|a| a["state"] == "failed")
+        .take(MAX_FAILURES)
+    {
+        let Some(id) = a["id"].as_u64() else {
+            paths.push(String::new());
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut labels = vec![];
+        let mut current = id;
+        while let Some(node) = by_id.get(&current) {
+            if labels.len() == 32 || !seen.insert(current) {
+                labels.push("…");
+                break;
+            }
+            let text = node["label"].as_str().unwrap_or_default();
+            labels.push(&text[..text.floor_char_boundary(512)]);
+            let Some(parent) = node["parent"].as_u64() else {
+                break;
+            };
+            current = parent;
+        }
+        labels.reverse();
+        paths.push(labels.join(" → "));
+    }
+    items.retain(|a| a["state"] == "failed");
+    for (item, path) in items.iter_mut().zip(paths) {
+        item["path"] = serde_json::json!(path);
+    }
 }

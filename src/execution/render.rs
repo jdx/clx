@@ -174,9 +174,22 @@ fn row(run: &Run, a: &Activity, t: u32, tick: usize, cols: usize, color: bool) -
     {
         detail = blocker_reason(kind).into();
     }
+    // Long project paths should not push a reason or measurement off screen.
+    // Leave at least a marker and a short job name, even when deeply nested.
+    let reserve = if cols >= 18 && (!matches!(a.state, State::Running) || a.count.is_some()) {
+        width(&detail).min(cols / 2)
+    } else {
+        0
+    };
+    let limit = if reserve == 0 {
+        cols
+    } else {
+        cols - reserve - 2
+    };
+    let head = truncate_str(&head, limit, "…");
     let remaining = cols.saturating_sub(width(&head) + 2);
     let mut line = tint(
-        &truncate_str(&head, cols, "…"),
+        &head,
         if root && a.state == State::Running {
             "1;36"
         } else {
@@ -308,7 +321,7 @@ pub fn frame_at(
         return lines;
     }
     let mut out = vec![row(run, root, t, tick, cols, color)];
-    let cap = rows.saturating_sub(2).min(6);
+    let cap = rows.saturating_sub(2).min((rows / 4).clamp(6, 14));
     let mut active: Vec<_> = run
         .activities
         .values()

@@ -170,12 +170,14 @@ impl History {
         let mut slow = Vec::new();
         let mut retries = 0u64;
         let mut failed = 0;
+        let mut failures = Vec::new();
         let mut longest = (0, 0);
         for (&id, m) in &self.timing {
             let a = &run.activities[&id];
             retries += u64::from(m.retries);
             if a.state == State::Failed {
                 failed += 1;
+                failures.push((std::cmp::Reverse(a.changed_at), id));
             }
             let end = if matches!(a.state, State::Done | State::Failed) {
                 a.changed_at
@@ -213,7 +215,16 @@ impl History {
             .collect::<Vec<_>>();
         let pause = (longest.0 > 0)
             .then(|| json!({"id":longest.1,"path":path(run,longest.1),"idle_s":longest.0}));
-        json!({"stall_count":self.stalled(t).count(),"slowest":slowest,"failures":failed,"retries":retries,"stalls":stalls,"longest_pause":pause,"recent":recent})
+        failures.sort_unstable();
+        let recent_failures: Vec<_> = failures
+            .into_iter()
+            .take(8)
+            .map(|(at, id)| {
+                let a = &run.activities[&id];
+                json!({"id":id, "at_s":at.0, "path":path(run,id), "detail":a.detail})
+            })
+            .collect();
+        json!({"recent_failures":recent_failures,"stall_count":self.stalled(t).count(),"slowest":slowest,"failures":failed,"retries":retries,"stalls":stalls,"longest_pause":pause,"recent":recent})
     }
 
     pub fn summary(&self, run: &Run, t: u32) -> Option<String> {

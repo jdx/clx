@@ -572,3 +572,72 @@ fn inspect_keeps_longest_pause_after_recovery_leaves_recent_history() {
             .contains("Longest pause  host → llvm  41s idle")
     );
 }
+
+#[test]
+fn failure_inspection_expands_paths_without_command_output() {
+    let path = std::env::temp_dir().join(format!("clx-failures-{}.jsonl", std::process::id()));
+    let out = clx()
+        .args(["run", "--format", "jsonl", "--events"])
+        .arg(&path)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"
+            "$CLX" start --id host mac-ci
+            "$CLX" start --id job --parent host Health
+            "$CLX" message job "port unavailable"
+            echo private >&2
+            "$CLX" finish job failure
+            "$CLX" finish host
+            exit 7"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    let text = clx()
+        .arg("inspect")
+        .arg(&path)
+        .arg("--failures")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("mac-ci → Health") && text.contains("port unavailable"),
+        "{text}"
+    );
+    let out = clx()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--json", "--failures"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["activities"].as_array().unwrap().len(), 1);
+    assert_eq!(data["activities"][0]["path"], "mac-ci → Health");
+    assert_eq!(
+        data["report"]["recent_failures"][0]["detail"],
+        "port unavailable"
+    );
+    assert!(data["action"].as_str().unwrap().contains("stderr"));
+    assert!(!data.to_string().contains("private"));
+}
+
+#[test]
+fn narrow_rows_keep_counts_and_tall_frames_fit_more_work() {
+    let mut session = Session::new("run".into());
+    for i in 0..10 {
+        let start = serde_json::json!({"event":"start","id":format!("job{i}"),"label":"a very long package name that needs truncation","total":123});
+        session.feed(0, format!("{start}\n").as_bytes(), |_| {});
+    }
+    let narrow = clx::execution::render::frame(&session.run, 1, 34, 24, false);
+    assert!(narrow[1].contains("0/123"), "{narrow:?}");
+    assert!(
+        narrow
+            .iter()
+            .all(|line| console::measure_text_width(line) < 34)
+    );
+    let tall = clx::execution::render::frame(&session.run, 1, 100, 48, false);
+    assert_eq!(tall.len(), 11);
+}

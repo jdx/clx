@@ -13,7 +13,7 @@ const HELP: &str = "clx — one progress display for a process tree
 
 Usage
   clx run [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
-  clx inspect FILE [--json]
+  clx inspect FILE [--failures] [--json]
   clx demo <fleet|install|build|check> [--at SECONDS] [--speed FACTOR] [--format MODE] [--rex]
 
 Report progress from a child
@@ -31,7 +31,8 @@ Report progress from a child
 Options
   --format MODE  auto (default), terminal, ci, agent or jsonl
   --events FILE  Save worker records to a new file, or snapshots in jsonl mode
-  --rex          Send OSC 7501 status on a live terminal
+  --rex          Send OSC 7501 status on a live terminal (also CLX_REX=1 for run)
+  --failures     Expand failed activity paths and their last messages
   --at SECONDS   Inspect one instant of a demo without waiting
   --speed FACTOR Replay a demo at 1 to 1000 times normal speed
   -V, --version  Print the installed version

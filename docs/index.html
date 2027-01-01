@@ -9,6 +9,7 @@
 <link rel="canonical" href="https://clx.jdx.dev/">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="site.css">
+<script src="recordings.js" defer></script>
 <script src="site.js" defer></script>
 </head>
 <body>
@@ -48,26 +49,32 @@
 <h1>One display for<br>parallel jobs<span>.</span></h1>
 <p class="lead">Track a build, a Python test suite and a Rust CLI in one terminal. Keep command output separate and send concise updates to CI and coding agents.</p>
 <div class="actions"><a class="primary" href="#install">Get started <span>↓</span></a><a href="https://docs.rs/clx/latest/clx/progress/">Browse the API ↗</a></div>
-<figure>
+<figure id="player">
 <div class="toolbar">
-<div role="group" aria-label="Preview mode"><button aria-pressed="true" id="tty">Terminal</button><button aria-pressed="false" id="ci">CI log</button></div>
-<button id="play">Play</button>
+<select id="scenario" aria-label="Recording">
+<option value="0">Fleet rollout</option><option value="1">Failed check</option>
+</select>
+<div role="group" aria-label="Output mode"><button aria-pressed="true" id="terminal">Terminal</button><button aria-pressed="false" id="ci">CI</button><button aria-pressed="false" id="agent">Agent</button></div>
 </div>
-<div class="terminal" role="img" aria-label="Illustration of three concurrent jobs building a documentation site">
-<div class="prompt"><b>❯</b> cargo run --quiet</div>
-<div id="screen"><div>✓ Parse Markdown</div><div>◜ Render pages</div><div>◜ Index search</div></div>
+<div class="terminal">
+<div class="prompt"><b>❯</b> <span id="command">clx demo fleet</span></div>
+<div id="screen" aria-label="Recorded command output" tabindex="0">◜ mise bootstrap    batch 1/2</div>
 </div>
-<figcaption>Simulated build · Switch views to compare the same work.</figcaption>
+<div class="transport">
+<button id="play" type="button">▶ Play</button>
+<input type="range" min="0" max="126" value="30" id="seek" aria-label="Playback position">
+<output id="clock" for="seek">0:30 / 2:06</output>
+</div>
+<figcaption>Recorded from <code>clx demo</code> · <button id="jump">Jump to the stall</button></figcaption>
 </figure>
 </section>
 <section id="install">
 <h2>Installation</h2>
-<p>Install the CLI from the main branch with Rust 1.97 or later. Run a demo to see parallel work, a stalled download and its recovery.</p>
-<pre data-lang="Shell"><code>cargo install --git https://github.com/jdx/clx --locked
+<p>Install the CLI with Rust 1.97 or later. Run a demo to see parallel work, a stalled download and its recovery.</p>
+<pre data-lang="Shell"><code>cargo install clx --version 4 --locked
 clx demo fleet</code></pre>
-<p>For a Rust application, use the same source.</p>
-<pre data-lang="Shell"><code>cargo add clx --git https://github.com/jdx/clx</code></pre>
-<p>Once v4 is on crates.io, use <code>cargo install clx --version 4 --locked</code> for the CLI or add the published library to <code>Cargo.toml</code>.</p>
+<p>For a Rust application, add clx to your dependencies.</p>
+<pre data-lang="Shell"><code>cargo add clx@4</code></pre>
 <pre data-lang="Cargo.toml"><code>[dependencies]
 clx = "4"</code></pre>
 </section>
@@ -181,6 +188,7 @@ fn main() {
 <pre data-lang="Shell"><code>clx run --format agent -- ./ci.sh
 clx run --format jsonl --events run.jsonl -- ./ci.sh
 clx inspect run.jsonl --json</code></pre>
+<p>To expand only the failed steps, use <code>clx inspect run.jsonl --failures</code> on the <a href="https://github.com/jdx/clx">main branch</a>. Add <code>--json</code> for activity paths, the last public progress messages and a suggested next action.</p>
 <p>Run <code>clx inspect run.jsonl</code> in another shell while the command runs. You can see which tasks need input, which are waiting for another task, and whether a transfer has gone 15 seconds without receiving bytes. The final snapshot includes the exit code, slowest operations, retries and failures. Snapshots include public progress messages and leave command output on its original streams.</p>
 <p>Keep stdout available for command results. When a log collector or coding agent captures the terminal, choose text output before starting jobs. Some collectors allocate a pseudo-terminal, so a TTY check alone can miss them.</p>
 <pre data-lang="Rust"><code>use clx::progress::{set_output, ProgressOutput};
