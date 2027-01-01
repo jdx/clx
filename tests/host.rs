@@ -245,6 +245,27 @@ fn byte_counts_are_scaled_and_clear_when_a_download_finishes() {
 }
 
 #[test]
+fn finished_counts_only_survive_in_history() {
+    let mut session = Session::new("Build".into());
+    session.feed(
+        0,
+        br#"{"event":"start","id":"a","label":"Build","total":4}
+{"event":"advance","id":"a","by":1}
+"#,
+        |_| {},
+    );
+    assert_eq!(session.run.percent(), Some(25));
+    session.feed(
+        1,
+        br#"{"event":"finish","id":"a","outcome":"success"}
+"#,
+        |_| {},
+    );
+    assert_eq!(session.run.percent(), None);
+    assert_eq!(session.run.activities[&2].count.as_ref().unwrap().done, 1);
+}
+
+#[test]
 fn blockers_and_dependency_waits_are_live_states() {
     let mut session = Session::new("Build".into());
     session.feed(
