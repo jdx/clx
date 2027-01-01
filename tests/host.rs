@@ -533,3 +533,21 @@ fn inspect_keeps_blockers_when_the_run_has_many_jobs() {
     assert_eq!(jobs[0]["id"], 51);
     assert_eq!(jobs[1]["id"], 50);
 }
+
+#[test]
+fn inspect_keeps_longest_pause_after_recovery_leaves_recent_history() {
+    let file = std::env::temp_dir().join(format!("clx-recovered-{}", std::process::id()));
+    let report = serde_json::json!({
+        "schema":"clx.run.v1","activities":[],"exit_code":0,
+        "report":{"stalls":[],"recent":[],"longest_pause":{"path":"host → llvm","idle_s":41}}
+    });
+    std::fs::write(&file, format!("{report}\n")).unwrap();
+    let out = clx().arg("inspect").arg(&file).output().unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("Longest pause  host → llvm  41s idle")
+    );
+}

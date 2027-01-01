@@ -279,6 +279,10 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 println!("{key} {}", data["report"][key]);
             }
         }
+        let pause = &data["report"]["longest_pause"];
+        if let Some(idle) = pause["idle_s"].as_u64() {
+            println!("Longest pause  {}  {idle}s idle", label(&pause["path"]));
+        }
         for a in data["report"]["slowest"].as_array().into_iter().flatten() {
             println!("{}s  {}", a["elapsed_s"], label(&a["path"]));
         }
