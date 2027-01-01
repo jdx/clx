@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod commands;
+#[cfg(unix)]
+mod runs;
 use clx::execution::{Run, State, demo, render};
 use std::{
     env,
@@ -12,8 +14,12 @@ use std::{
 const HELP: &str = "clx — one progress display for a process tree
 
 Usage
-  clx run [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
-  clx inspect FILE [--failures] [--json]
+  clx run [--history] [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
+  clx ls [--json]
+  clx inspect FILE|ID|--last [--failures | --slowest N] [--json]
+  clx watch [FILE|ID|--last] [--until blocked,failed,stalled,finished] [--json]
+  clx replay [FILE|ID|--last] [--json]
+  clx compare [--last --previous] [--json]
   clx demo <fleet|install|build|check> [--at SECONDS] [--speed FACTOR] [--format MODE] [--rex]
 
 Report progress from a child
@@ -26,10 +32,12 @@ Report progress from a child
   clx resume ID
   clx retry ID
   clx reset ID
-  clx finish ID [success|failure]
+  clx metrics ID MESSAGE NAME=COUNT...
+  clx finish ID [success|failure|cached|skipped|cancelled]
 
 Options
   --format MODE  auto (default), terminal, ci, agent or jsonl
+  --history      Keep private progress snapshots here (also CLX_HISTORY=1)
   --events FILE  Save worker records to a new file, or snapshots in jsonl mode
   --rex          Send OSC 7501 status on a live terminal (also CLX_REX=1 for run)
   --failures     Expand failed activity paths and their last messages
@@ -79,11 +87,14 @@ fn run() -> io::Result<u8> {
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
+        Some(c @ ("ls" | "watch" | "compare" | "replay")) => {
+            return runs::run(c, env::args_os().skip(2));
+        }
         Some("inspect") => return commands::inspect(env::args_os().skip(2)),
         Some("run") => return commands::run(env::args_os().skip(2).collect()),
         Some(
-            "start" | "progress" | "advance" | "message" | "finish" | "waiting" | "blocked"
-            | "retry" | "reset" | "resume",
+            "metrics" | "start" | "progress" | "advance" | "message" | "finish" | "waiting"
+            | "blocked" | "retry" | "reset" | "resume",
         ) => {
             return commands::helper(
                 env::args_os()

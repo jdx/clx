@@ -1,7 +1,7 @@
 use super::invalid;
 use clx::execution::{
     Blocker, Format, Host,
-    protocol::{self, Outcome, Record},
+    protocol::{self, Record},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -13,6 +13,42 @@ pub fn helper(args: Vec<String>) -> io::Result<u8> {
     let mut args = args.into_iter();
     let cmd = args.next().unwrap();
     let mut next = || args.next().ok_or_else(|| invalid("missing argument"));
+    if cmd == "metrics" {
+        let id = next()?;
+        let message = next()?;
+        let mut counters = protocol::Metrics::new();
+        for pair in args {
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| invalid("expected NAME=COUNT"))?;
+            if counters.insert(name.into(), number(value)?).is_some() {
+                return Err(invalid("duplicate metric"));
+            }
+        }
+        let frame = protocol::Frame::message(&id, &message, counters);
+        if !protocol::valid_id(&id) || frame.metrics.is_empty() || !frame.valid() {
+            return Err(invalid("invalid metrics"));
+        }
+        frame.send()?;
+        return Ok(0);
+    }
+    if cmd == "finish" {
+        use protocol::Completion;
+        let id = next()?;
+        let result = match args.next().as_deref() {
+            None | Some("success") => Completion::Success,
+            Some("failure") => Completion::Failure,
+            Some("cached") => Completion::Cached,
+            Some("skipped") => Completion::Skipped,
+            Some("cancelled") => Completion::Cancelled,
+            _ => return Err(invalid("invalid outcome")),
+        };
+        if !protocol::valid_id(&id) || args.next().is_some() {
+            return Err(invalid("expected a valid activity ID and optional outcome"));
+        }
+        protocol::Frame::finish(&id, result).send()?;
+        return Ok(0);
+    }
     let record = match cmd.as_str() {
         "start" => {
             let (mut id, mut parent, mut total, mut unit) = (None, None, None, None);
@@ -69,14 +105,6 @@ pub fn helper(args: Vec<String>) -> io::Result<u8> {
             id: next()?,
             message: next()?,
         },
-        "finish" => Record::Finish {
-            id: next()?,
-            outcome: match args.next().as_deref() {
-                None | Some("success") => Outcome::Success,
-                Some("failure") => Outcome::Failure,
-                _ => return Err(invalid("expected success or failure")),
-            },
-        },
         _ => return Err(invalid("unknown command")),
     };
     if args.next().is_some() {
@@ -117,9 +145,11 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
     let mut format = Format::detect();
     let mut rex = std::env::var("CLX_REX").as_deref() == Ok("1");
     let mut events = None;
+    let mut history = clx::execution::recording::enabled();
     loop {
         match args.next().as_deref().and_then(OsStr::to_str) {
             Some("--") => break,
+            Some("--history") => history = true,
             Some("--rex") => rex = true,
             Some("--events") => {
                 events = Some(args.next().ok_or_else(|| invalid("expected event file"))?)
@@ -151,7 +181,7 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
         .into_owned();
     let mut command = Command::new(program);
     command.args(args);
-    let mut host = Host::new(label).format(format).rex(rex);
+    let mut host = Host::new(label).format(format).rex(rex).history(history);
     if let Some(path) = events {
         host = host.events(path);
     }
@@ -161,32 +191,54 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
 /// Inspect a live or finished snapshot file without consuming the worker's
 /// streams. A writer may be between the payload and its terminating newline.
 pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
-    use std::io::{Read, Seek, SeekFrom};
     let path = args
         .next()
-        .ok_or_else(|| invalid("expected snapshot file"))?;
-    let (mut json, mut failures) = (false, false);
-    for arg in args {
+        .ok_or_else(|| invalid("expected snapshot file or --last"))?;
+    let path = clx::execution::recording::resolve(Path::new(&path))?;
+    let (mut json, mut failures, mut slowest) = (false, false, None);
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--json") if !json => json = true,
-            Some("--failures") if !failures => failures = true,
-            _ => return Err(invalid("usage: clx inspect FILE [--failures] [--json]")),
+            Some("--failures") if !failures && slowest.is_none() => failures = true,
+            Some("--slowest") if slowest.is_none() && !failures => {
+                slowest = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse::<usize>().ok())
+                        .filter(|n| (1..=128).contains(n))
+                        .ok_or_else(|| invalid("expected --slowest 1..128"))?,
+                );
+            }
+            _ => {
+                return Err(invalid(
+                    "usage: clx inspect FILE [--failures | --slowest N] [--json]",
+                ));
+            }
         }
     }
-    let mut file = std::fs::File::open(path)?;
-    let end = file.seek(SeekFrom::End(0))?;
-    let start = end.saturating_sub(32 * 1024 * 1024);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::new();
-    file.take(end - start).read_to_end(&mut tail)?;
-    let line = tail
-        .rsplit(|b| *b == b'\n')
-        .nth(1)
-        .ok_or_else(|| invalid("no complete snapshot yet"))?;
-    let mut data: serde_json::Value =
-        serde_json::from_slice(line).map_err(|_| invalid("invalid snapshot"))?;
-    if data["schema"] != "clx.run.v1" {
-        return Err(invalid("expected --format jsonl snapshots"));
+    let mut data = super::runs::latest(&path)?;
+    if let Some(n) = slowest {
+        data["report"]["slowest"] = super::runs::slowest(&data, n).into();
+    }
+    let metrics: Vec<_> = data["activities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| {
+            a["metrics"].is_object()
+                || matches!(
+                    a["result"].as_str(),
+                    Some("skipped" | "cached" | "cancelled")
+                )
+        })
+        .take(32)
+        .map(|a| {
+            serde_json::json!({
+                "id": a["id"], "label": a["label"], "metrics": a["metrics"], "result": a["result"]
+            })
+        })
+        .collect();
+    if !metrics.is_empty() {
+        data["report"]["measurements"] = metrics.into();
     }
     let focus = data["focus_id"].as_u64();
     let stalls = data["report"]["stalls"]
@@ -195,24 +247,7 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         .flatten()
         .filter_map(|item| item["id"].as_u64())
         .collect::<std::collections::HashSet<_>>();
-    let child_failed = data["activities"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|a| a["state"] == "failed"));
-    // A successful command may deliberately tolerate a failed optional job.
-    let action = if data["exit_code"] == 0 || data["run"]["state"] == "done" {
-        None
-    } else if data["requires_human"] == true {
-        Some("Ask the operator to resolve the blocked activity")
-    } else if child_failed
-        || data["exit_code"].as_i64().is_some_and(|n| n != 0)
-        || data["run"]["state"] == "failed"
-    {
-        Some("Check the failed step and the command's stderr before retrying")
-    } else if data["exit_code"].is_null() && !stalls.is_empty() {
-        Some("Inspect the stalled transfer and its waiting tasks")
-    } else {
-        None
-    };
+    let action = super::runs::action(&data);
     data["action"] = serde_json::json!(action);
     let order: std::collections::HashMap<_, _> = data["report"]["failure_ids"]
         .as_array()
@@ -306,6 +341,24 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             }
             return Ok(0);
         }
+        for m in data["report"]["measurements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let counters = m["metrics"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| format!("{}={}", label(&serde_json::json!(k)), v))
+                .collect::<Vec<_>>()
+                .join("  ");
+            println!(
+                "{}  {}  {counters}",
+                label(&m["label"]),
+                label(&m["result"])
+            );
+        }
         for stall in data["report"]["stalls"].as_array().into_iter().flatten() {
             println!(
                 "#{} {} no bytes received for {}s · {} waiting",
@@ -328,7 +381,7 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             println!("Longest pause  {}  {idle}s idle", label(&pause["path"]));
         }
         for a in data["report"]["slowest"].as_array().into_iter().flatten() {
-            println!("{}s  {}", a["elapsed_s"], label(&a["path"]));
+            println!("{}  {}", super::runs::duration(a), label(&a["path"]));
         }
         for a in data["report"]["recent"].as_array().into_iter().flatten() {
             println!(

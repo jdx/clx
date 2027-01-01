@@ -35,6 +35,12 @@ Try `--format agent` for short progress reports or
 Run `clx inspect run.jsonl` during a job or after it ends to see blockers,
 stalled transfers, recent milestones and the slowest operations.
 Add `--json` for a compact response suitable for an agent.
+To keep private, per-directory history on Unix, add `--history` to
+`clx run`. Use `clx ls`, `clx replay --last` or `clx compare --last --previous`.
+An agent can use `clx watch --until blocked,failed,finished --json` to wait
+for a change that needs attention. See [run history](execution.md#keep-and-inspect-a-run)
+for retention and privacy details.
+
 The [execution guide](execution.md) covers embedding a host and joining
 it from Rust. See [CLX/1](protocol.md) to implement a worker without
 installing a library, or [migrating to v4](v4.md) to upgrade from clx 3.

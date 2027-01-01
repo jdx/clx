@@ -15,7 +15,11 @@ rust-version = "1.97"
 default = []
 log = ["dep:log"]
 
+[workspace]
+members = ["clx-protocol"]
+
 [dependencies]
+clx-protocol = { version = "1", path = "clx-protocol" }
 console = "0.16"
 ctrlc = "3"
 is_ci = "1"
@@ -34,6 +38,7 @@ signal-hook = "0.3"
 nix = { version = "0.32", features = ["signal", "user"] }
 
 [dev-dependencies]
+tempfile = "3"
 vt100 = "0.18.0"
 test-log = "0.2"
 

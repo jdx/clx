@@ -2,10 +2,10 @@ min_version = "2026.12.23"
 
 [tasks.ci]
 run = [
-  "cargo clippy --all-targets --all-features",
-  "cargo fmt --check",
-  "cargo test --all-features -- --test-threads=1",
-  "cargo package --locked --allow-dirty --no-verify",
+  "cargo clippy --workspace --all-targets --all-features",
+  "cargo fmt --all --check",
+  "cargo test --workspace --all-features -- --test-threads=1",
+  "cargo package --workspace --locked --allow-dirty --no-verify",
   "cargo run --example progress",
 ]
 

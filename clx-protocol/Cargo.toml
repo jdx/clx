@@ -1,0 +1,15 @@
+[package]
+name = "clx-protocol"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Small CLX/1 producer for nested command-line tools"
+license = "MIT"
+repository = "https://github.com/jdx/clx"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

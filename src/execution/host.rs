@@ -1,9 +1,12 @@
 //! Unix host for CLX/1. Progress never shares a stream with command output.
-use super::Format;
 use super::{
     Event, State,
     protocol::{self, Outcome, Record, Session},
     render,
+};
+use super::{
+    Format,
+    recording::{self, Recorder},
 };
 use nix::{
     libc,
@@ -50,6 +53,7 @@ pub struct Host {
     label: String,
     format: Format,
     events: Option<PathBuf>,
+    history: bool,
     rex: bool,
 }
 
@@ -61,8 +65,15 @@ impl Host {
             label: label.into(),
             format: Format::detect(),
             events: None,
+            history: recording::enabled(),
             rex: false,
         }
+    }
+
+    /// Keep private snapshots under a discoverable project-scoped ID.
+    pub fn history(mut self, enabled: bool) -> Self {
+        self.history = enabled;
+        self
     }
 
     /// Override detection. Captured terminals still use plain output.
@@ -92,6 +103,7 @@ impl Host {
             label,
             format,
             events,
+            history,
             rex,
         } = self;
         if label.trim().is_empty() {
@@ -160,7 +172,12 @@ impl Host {
         } else {
             format
         };
-        execute(command, label, format, log, rex)
+        let recorder = if history {
+            Some(Recorder::create()?)
+        } else {
+            None
+        };
+        execute(command, label, format, log, rex, recorder)
     }
 }
 
@@ -215,10 +232,21 @@ struct Display {
     tick: u32,
     focus: Option<(u32, State)>,
     rex: bool,
+    recorder: Option<Recorder>,
     last_rex: String,
     last_osc: Option<(crate::osc::ProgressState, u8)>,
 }
 impl Display {
+    fn record(&mut self, session: &Session, t: u32, exit: Option<u8>) {
+        if let Some(r) = &mut self.recorder
+            && r.capture(session, t, exit.map(i32::from), str::to_owned)
+                .is_err()
+        {
+            self.recorder = None;
+            self.clear();
+            let _ = writeln!(io::stderr(), "clx: unable to continue recording history");
+        }
+    }
     fn metadata(&mut self, run: &super::Run, finished: bool) {
         use crate::osc::{self, ProgressState};
         if self.rex {
@@ -273,8 +301,7 @@ impl Display {
         }
         self.printed = revision;
         self.tick = t;
-        let mut data = render::live_snapshot(run, t);
-        data["report"] = session.history.report(run, t);
+        let mut data = session.snapshot(t);
         self.snapshot_seq += 1;
         data["seq"] = serde_json::json!(self.snapshot_seq);
         data["exit_code"] = serde_json::json!(exit);
@@ -296,7 +323,7 @@ impl Display {
         cancelled: bool,
         log: &mut Option<File>,
     ) {
-        if session.run.sequence > 1 || format == Format::Jsonl {
+        if session.run.sequence > 1 || format == Format::Jsonl || self.recorder.is_some() {
             let completed = session
                 .run
                 .activities
@@ -324,6 +351,7 @@ impl Display {
                     count: None,
                 },
             );
+            self.record(session, t, Some(exit));
             if format == Format::Jsonl {
                 self.snapshot(session, t, Some(exit), log);
             } else {
@@ -668,7 +696,11 @@ fn execute(
     format: Format,
     mut log: Option<File>,
     rex: bool,
+    recorder: Option<Recorder>,
 ) -> io::Result<u8> {
+    if let Some(r) = &recorder {
+        command.env("CLX_RUN_ID", r.id());
+    }
     let (read, write) = io::pipe()?;
     let mut pipe = reader(read)?;
     let fd = write.as_raw_fd();
@@ -708,8 +740,10 @@ fn execute(
     let mut session = Session::new(label);
     let mut display = Display {
         rex,
+        recorder,
         ..Display::default()
     };
+    display.record(&session, 0, None);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -747,7 +781,7 @@ fn execute(
         let t = elapsed.as_secs() as u32;
         let result = foreground.poll(&mut child, &mut display, &monitor)?;
         drain(&mut pipe, result.is_some(), |bytes| {
-            session.feed(t, bytes, |event| {
+            session.feed_frames(elapsed, bytes, |event| {
                 if format != Format::Jsonl
                     && let Some(file) = log.as_mut()
                     && writeln!(file, "{}", serde_json::to_string(event).unwrap()).is_err()
@@ -769,11 +803,12 @@ fn execute(
             });
         }
         if let Some(status) = result {
-            session.history.tick(t);
+            session.tick(elapsed);
             break status;
         }
         if elapsed >= next && monitor.cancellation().is_none() {
-            session.history.tick(t);
+            session.tick(elapsed);
+            display.record(&session, t, None);
             if format == Format::Jsonl {
                 display.snapshot(&session, t, None, &mut log);
             } else {

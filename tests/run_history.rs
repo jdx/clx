@@ -1,0 +1,223 @@
+#![cfg(unix)]
+
+use serde_json::Value;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+fn cli(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clx"));
+    cmd.current_dir(home)
+        .env("CLX_HISTORY_DIR", home.join("history"))
+        .env("CLX", env!("CARGO_BIN_EXE_clx"))
+        .env_remove("CLX_NO_PROGRESS")
+        .env_remove("CLX_HISTORY")
+        .env_remove("CLX_PROGRESS_FD");
+    cmd
+}
+
+fn json(home: &std::path::Path, args: &[&str]) -> Value {
+    let result = cli(home).args(args).arg("--json").output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn nested_snapshots_keep_metrics_outcomes_and_public_data_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for n in ["4", "9"] {
+        let result = cli(home)
+            .env("N", n)
+            .args([
+                "run",
+                "--history",
+                "--format",
+                "agent",
+                "--",
+                "sh",
+                "-ec",
+                r#"
+            "$CLX" start --id lint lint
+            "$CLX" start --id compile --parent lint compile
+            "$CLX" metrics compile built hits="$N" misses=1
+            "$CLX" finish compile cached
+            "$CLX" finish lint
+            echo private-output
+            echo private-diagnostic >&2
+        "#,
+                "private-arg",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"private-output\n");
+    }
+    let rows = json(home, &["ls"]);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    let id = rows[0]["id"].as_str().unwrap();
+    let data = json(home, &["inspect", id, "--slowest", "2"]);
+    assert_eq!(data["run_id"], id);
+    assert_eq!(data["rejected"], 0);
+    assert_eq!(data["report"]["measurements"][0]["result"], "cached");
+    assert_eq!(data["report"]["measurements"][0]["metrics"]["hits"], 9);
+    let changes = json(home, &["compare", "--last", "--previous"]);
+    assert!(
+        changes["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == "lint → compile" && c["metric"] == "hits" && c["delta"] == 5)
+    );
+    let output = cli(home).args(["replay", "--last"]).output().unwrap();
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("lint → compile")
+    );
+    let files = fs::read_dir(home.join("history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for entry in fs::read_dir(files).unwrap() {
+        let file = entry.unwrap().path();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert!(!fs::read_to_string(file).unwrap().contains("private-"));
+    }
+    let other = home.join("other");
+    fs::create_dir(&other).unwrap();
+    let result = cli(home)
+        .current_dir(other)
+        .args(["ls", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.stdout, b"[]\n");
+}
+
+#[test]
+fn watch_returns_on_real_block_and_does_not_answer_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut child = cli(home)
+        .args([
+            "run",
+            "--history",
+            "--format",
+            "agent",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        "$CLX" start --id deploy Deploy
+        "$CLX" blocked deploy permission
+        touch ready
+        for i in 1 2 3 4 5 6 7 8 9 10; do test -f approved && break; sleep .5; done
+        "$CLX" resume deploy
+        "$CLX" finish deploy failure
+        exit 7
+    "#,
+        ])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !home.join("ready").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let row = json(home, &["watch", "--until", "blocked,failed,finished"]);
+    assert_eq!(row["state"], "blocked");
+    assert_eq!(row["reason"], "permission");
+    assert_eq!(row["requires_human"], true);
+    assert!(row["action"].as_str().unwrap().contains("operator"));
+    assert!(child.try_wait().unwrap().is_none());
+    fs::write(home.join("approved"), "").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    let row = json(home, &["watch", "--until", "finished"]);
+    assert_eq!(row["exit_code"], 7);
+    assert_eq!(row["state"], "finished");
+    assert_eq!(
+        json(home, &["inspect", "--last", "--failures"])["activities"][0]["label"],
+        "Deploy"
+    );
+}
+
+#[test]
+fn history_is_opt_in_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    assert!(
+        cli(home)
+            .args(["run", "--", "true"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!home.join("history").exists());
+    for _ in 0..22 {
+        assert!(
+            cli(home)
+                .env("CLX_HISTORY", "1")
+                .args(["run", "--", "true"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert_eq!(json(home, &["ls"]).as_array().unwrap().len(), 20);
+}
+
+#[test]
+fn interrupted_recordings_do_not_leave_watchers_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let sample = serde_json::json!({
+        "schema": "clx.run.v1", "seq": 1, "run_id": "00000000000000000000000000000001",
+        "run": {"label": "build", "state": "running"},
+        "activities": [], "report": {}, "elapsed_s": 1,
+        "padding": "a".repeat(16384),
+    });
+    fs::write(home.join("sample.jsonl"), format!("{sample}\n{{\"seq\":2")).unwrap();
+    let result = cli(home)
+        .args(["watch", "sample.jsonl", "--until", "finished"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("interrupted"));
+}
+
+#[test]
+fn invalid_extensions_do_not_advance_state_or_destroy_good_samples() {
+    use clx::execution::protocol::Session;
+    let mut session = Session::new("root".into());
+    session.feed(
+        0,
+        br#"{"event":"start","id":"step","label":"check"}
+{"event":"message","id":"step","message":"ok","metrics":{"hits":2}}
+{"event":"message","id":"step","message":"bad","metrics":{"elapsed_ms":999}}
+{"event":"message","id":"step","message":"bad","metrics":{"not an identifier":3}}
+{"event":"finish","id":"step","outcome":"failure","result":"skipped"}
+"#,
+        |_| {},
+    );
+    assert_eq!(session.rejected, 3);
+    let snapshot = session.snapshot(0);
+    assert_eq!(snapshot["activities"][0]["metrics"]["hits"], 2);
+    assert_eq!(snapshot["activities"][0]["state"], "running");
+    session.feed(
+        1,
+        br#"{"event":"reset","id":"step"}
+{"event":"finish","id":"step","outcome":"success","result":"skipped"}
+"#,
+        |_| {},
+    );
+    let snapshot = session.snapshot(1);
+    assert!(snapshot["activities"][0]["metrics"].is_null());
+    assert_eq!(snapshot["activities"][0]["result"], "skipped");
+}

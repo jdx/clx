@@ -620,6 +620,29 @@ impl ProgressJob {
         self.prop("message", msg);
     }
 
+    #[cfg(unix)]
+    fn public_activity_id(&self) -> Option<String> {
+        if !super::pipe::attached() || is_disabled() || output() == ProgressOutput::Quiet {
+            return None;
+        }
+        self.activity.as_ref()?.public_id(self)
+    }
+
+    /// Apply these variables to a child command, never the process environment.
+    /// Only a running public job can parent a subprocess.
+    #[cfg(unix)]
+    pub fn child_env(&self) -> Option<[(&'static str, String); 3]> {
+        super::pipe::child_env(&self.public_activity_id()?)
+    }
+
+    /// Report an absolute sample of public counters with a human-readable fallback.
+    #[cfg(unix)]
+    pub fn activity_metrics(&self, message: &str, metrics: super::pipe::Metrics) {
+        if let Some(id) = self.public_activity_id() {
+            let _ = super::pipe::Frame::message(&id, message, metrics).send();
+        }
+    }
+
     /// Send a public detail to a connected parent. Local messages and
     /// arbitrary template properties are never forwarded automatically.
     #[cfg(unix)]

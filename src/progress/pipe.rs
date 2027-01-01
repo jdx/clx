@@ -6,147 +6,15 @@
 //! [`super::ProgressJobBuilder::activity`] emit progress. Diagnostics still
 //! go to stderr. See the protocol in the repository for the wire format.
 use super::{ProgressJob, ProgressStatus};
-use nix::libc;
-use serde::{Deserialize, Serialize};
+pub use clx_protocol::{Activity as Worker, Completion, Frame, Metrics, child_env};
+pub use clx_protocol::{
+    MAX_RECORD, Outcome, ROOT, Record, VERSION, descriptor, parent, send, valid_id,
+};
 use std::{
-    env, io,
+    io,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-
-pub const VERSION: &str = "1";
-pub const MAX_RECORD: usize = 512; // portable PIPE_BUF, including LF
-pub const ROOT: &str = "root";
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum Record {
-    Start {
-        id: String,
-        #[serde(default)]
-        parent: Option<String>,
-        label: String,
-        #[serde(default)]
-        total: Option<u64>,
-        #[serde(default)]
-        unit: Option<String>,
-    },
-    Progress {
-        id: String,
-        done: u64,
-        total: u64,
-        #[serde(default)]
-        unit: Option<String>,
-    },
-    Waiting {
-        id: String,
-        on: String,
-    },
-    Blocked {
-        id: String,
-        kind: crate::execution::Blocker,
-    },
-    Resume {
-        id: String,
-    },
-    Reset {
-        id: String,
-    },
-    Advance {
-        id: String,
-        #[serde(default = "one")]
-        by: u64,
-    },
-    Message {
-        id: String,
-        message: String,
-    },
-    Finish {
-        id: String,
-        outcome: Outcome,
-    },
-}
-fn one() -> u64 {
-    1
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Success,
-    Failure,
-}
-
-pub fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-}
-
-/// An absent or incompatible host makes instrumentation a no-op.
-pub fn descriptor() -> Option<i32> {
-    if env::var("CLX_PROTOCOL_VERSION").ok()?.as_str() != VERSION {
-        return None;
-    }
-    let fd = env::var("CLX_PROGRESS_FD").ok()?.parse::<i32>().ok()?;
-    if fd < 3 {
-        return None;
-    }
-    // Do not treat a stale descriptor that now points to a regular file as a host.
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat writes the supplied stat buffer on success.
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: fstat initialized the buffer on success.
-    let mode = unsafe { stat.assume_init() }.st_mode;
-    // SAFETY: F_GETFL takes no pointer, and fails for closed descriptors.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    (mode & libc::S_IFMT == libc::S_IFIFO
-        && flags >= 0
-        && flags & libc::O_ACCMODE == libc::O_WRONLY)
-        .then_some(fd)
-}
-
-/// Default parent activity passed by the task runner.
-pub fn parent() -> String {
-    env::var("CLX_PARENT_ID").unwrap_or_else(|_| ROOT.into())
-}
-
-/// Write one bounded JSON line in a single system call. A missing or closed
-/// host is a no-op. Use this only with a cooperating parent that drains the
-/// pipe, as a full blocking pipe will delay the producer.
-pub fn send(record: &Record) -> io::Result<()> {
-    let Some(fd) = descriptor() else {
-        return Ok(());
-    };
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    if line.len() > MAX_RECORD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CLX record exceeds 512 bytes",
-        ));
-    }
-    loop {
-        // SAFETY: no ownership of the inherited fd is taken. One write keeps
-        // independent producers from interleaving records.
-        let n = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
-        if n == line.len() as isize {
-            return Ok(());
-        }
-        if n >= 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::BrokenPipe => return Ok(()),
-            _ => return Err(error),
-        }
-    }
-}
 
 static HOST: OnceLock<String> = OnceLock::new();
 
@@ -252,6 +120,12 @@ impl Activity {
         });
         drop(guard);
         result
+    }
+
+    pub(super) fn public_id(&self, job: &ProgressJob) -> Option<String> {
+        self.report(job, None, false);
+        let phase = self.phase.lock().unwrap();
+        matches!(*phase, Phase::Started { .. } | Phase::Ancestor).then(|| job_id(job))
     }
 
     // Serialize just this job's notifications. Never hold the global job
