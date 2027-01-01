@@ -225,19 +225,22 @@ fn invalid_extensions_do_not_advance_state_or_destroy_good_samples() {
 }
 
 #[test]
-fn live_readers_wait_for_a_complete_sample_while_the_writer_holds_the_lock() {
+fn live_readers_wait_for_a_complete_sample_without_taking_the_writer_lock() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let mut file = fs::File::create(home.join("live.jsonl")).unwrap();
-    file.try_lock().unwrap();
-    file.write_all(br#"{"schema":"clx.run.v1","#).unwrap();
+
     let mut reader = cli(home)
         .args(["watch", "live.jsonl", "--until", "finished", "--json"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_millis(100));
+    assert!(reader.try_wait().unwrap().is_none());
+    file.try_lock().unwrap();
+    file.write_all(br#"{"schema":"clx.run.v1","#).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
     assert!(reader.try_wait().unwrap().is_none());
     file.write_all(b"\"exit_code\":0}\n").unwrap();
     let result = reader.wait_with_output().unwrap();

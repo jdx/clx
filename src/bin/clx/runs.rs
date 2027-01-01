@@ -22,16 +22,12 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
 }
 
 pub fn latest(path: &Path) -> io::Result<Value> {
-    // A managed writer holds the lock across creation and rotation. Give
-    // short-lived readers a bounded wait for the first complete sample.
+    // The writer may still be acquiring its exclusive lock. A reader must
+    // never compete for it before seeing the first complete snapshot.
     let mut file = File::open(path)?;
     for _ in 0..50 {
         if let Some(data) = last_complete(&mut file)? {
             return Ok(data);
-        }
-        if file.try_lock().is_ok() {
-            // The last write could have landed just before we got the lock.
-            break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -304,7 +300,8 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
         }
         let data = match latest(path) {
             Err(e)
-                if e.kind() == io::ErrorKind::UnexpectedEof
+                if managed
+                    && e.kind() == io::ErrorKind::UnexpectedEof
                     && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) =>
             {
                 std::thread::sleep(Duration::from_millis(200));
