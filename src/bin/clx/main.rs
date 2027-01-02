@@ -6,7 +6,6 @@ use clx::execution::{Run, State, demo, render};
 use std::{
     env,
     io::{self, IsTerminal, Write},
-    process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -60,7 +59,7 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-fn run() -> io::Result<u8> {
+fn run() -> io::Result<i32> {
     let mut argv = env::args_os().skip(1);
     let cmd = argv.next();
     if matches!(
@@ -90,9 +89,9 @@ fn run() -> io::Result<u8> {
         .and_then(std::ffi::OsStr::to_str)
     {
         Some(c @ ("explain" | "ls" | "watch" | "compare" | "replay")) => {
-            return runs::run(c, env::args_os().skip(2));
+            return runs::run(c, env::args_os().skip(2)).map(i32::from);
         }
-        Some("inspect") => return commands::inspect(env::args_os().skip(2)),
+        Some("inspect") => return commands::inspect(env::args_os().skip(2)).map(i32::from),
         Some("run") => return commands::run(env::args_os().skip(2).collect()),
         Some(
             "metrics" | "start" | "progress" | "advance" | "message" | "finish" | "waiting"
@@ -106,7 +105,8 @@ fn run() -> io::Result<u8> {
                             .map_err(|_| invalid("expected UTF-8 arguments"))
                     })
                     .collect::<io::Result<_>>()?,
-            );
+            )
+            .map(i32::from);
         }
         _ => {}
     }
@@ -263,18 +263,19 @@ fn run() -> io::Result<u8> {
             std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(factor)));
         }
     }
-    Ok(u8::from(run.root().state == State::Failed))
+    Ok(i32::from(run.root().state == State::Failed))
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(code) => code.into(),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+fn main() {
+    let code = match run() {
+        Ok(code) => code,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
         Err(e) => {
-            eprintln!("clx: {e}\nTry clx --help");
-            2.into()
+            let _ = writeln!(io::stderr(), "clx: {e}\nTry clx --help");
+            2
         }
-    }
+    };
+    std::process::exit(code);
 }
 
 #[test]

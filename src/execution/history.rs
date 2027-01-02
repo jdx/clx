@@ -69,6 +69,18 @@ fn waiting_count(run: &Run, id: u32) -> usize {
 }
 
 impl Timing {
+    // A dependency and a capacity constraint can overlap. Measure their
+    // union once, including a metric-only change on a running activity.
+    fn update_wait(&mut self, state: State, now_ms: u64) {
+        let waiting = matches!(state, State::Waiting { .. })
+            || (state == State::Running && self.metrics.get("capacity_wait") == Some(&1));
+        if waiting {
+            self.wait_since.get_or_insert(now_ms);
+        } else if let Some(start) = self.wait_since.take() {
+            self.wait_ms += now_ms.saturating_sub(start);
+        }
+    }
+
     fn durations(&self, now_ms: u64) -> (u64, u64) {
         let end = self.end_ms.unwrap_or(now_ms);
         let ongoing = self.wait_since.map_or(0, |start| end.saturating_sub(start));
@@ -80,13 +92,14 @@ impl Timing {
 }
 
 impl History {
-    pub fn extend(&mut self, id: u32, frame: &super::protocol::Frame) {
+    pub fn extend(&mut self, id: u32, state: State, frame: &super::protocol::Frame) {
         let timing = self.timing.get_mut(&id).unwrap();
         if !frame.metrics.is_empty() || matches!(frame.record, Record::Reset { .. }) {
             if timing.metrics != frame.metrics {
                 self.last_change_ms = self.time_ms;
             }
             timing.metrics.clone_from(&frame.metrics);
+            timing.update_wait(state, self.time_ms);
         }
         if matches!(frame.record, Record::Finish { .. }) {
             timing.end_ms = Some(self.time_ms);
@@ -109,7 +122,7 @@ impl History {
         }
         item["elapsed_s"] = end.saturating_sub(m.start).into();
         let (elapsed, waited) = m.durations(self.time_ms.max(u64::from(t) * 1000));
-        if !m.waited_on.is_empty() {
+        if waited > 0 || !m.waited_on.is_empty() {
             item["wait_ms"] = waited.into();
         }
         item["elapsed_ms"] = elapsed.into();
@@ -146,11 +159,7 @@ impl History {
             );
         }
         let timing = self.timing.get_mut(&id).unwrap();
-        if matches!(a.state, State::Waiting { .. }) {
-            timing.wait_since.get_or_insert(self.time_ms);
-        } else if let Some(start) = timing.wait_since.take() {
-            timing.wait_ms += self.time_ms.saturating_sub(start);
-        }
+        timing.update_wait(a.state, self.time_ms);
         if let State::Waiting { on } = a.state
             && timing.waited_on.len() < 16
             && !timing.waited_on.contains(&on)
@@ -338,6 +347,30 @@ impl History {
 #[cfg(test)]
 mod tests {
     use crate::execution::protocol::Session;
+
+    #[test]
+    fn capacity_wait_does_not_count_as_work() {
+        let mut s = Session::new("remote".into());
+        s.feed(
+            0,
+            br#"{"event":"start","id":"a","label":"unit"}
+{"event":"message","id":"a","message":"queued","metrics":{"capacity_wait":1}}
+"#,
+            |_| {},
+        );
+        assert_eq!(s.snapshot(12)["activities"][0]["wait_ms"], 12000);
+        s.feed(
+            60,
+            br#"{"event":"message","id":"a","message":"running","metrics":{"capacity_wait":0}}
+"#,
+            |_| {},
+        );
+        assert_eq!(s.snapshot(61)["activities"][0]["wait_ms"], 60000);
+        assert_eq!(
+            s.history.summary(&s.run, 61).as_deref(),
+            Some("unit 1s (+60s waiting)")
+        );
+    }
 
     #[test]
     fn waiting_for_a_long_step_is_not_slow_work() {

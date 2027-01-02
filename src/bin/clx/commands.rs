@@ -148,9 +148,9 @@ fn number(value: &str) -> io::Result<u64> {
         .parse()
         .map_err(|_| invalid("expected unsigned integer"))
 }
-pub fn run(args: Vec<OsString>) -> io::Result<u8> {
+pub fn run(args: Vec<OsString>) -> io::Result<i32> {
     let mut args = args.into_iter();
-    let mut format = Format::detect();
+    let mut format = None;
     let mut pty = false;
     let mut rex = std::env::var("CLX_REX").as_deref() == Ok("1");
     let mut events = None;
@@ -169,11 +169,11 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
             }
             Some("--format") => {
                 format = match args.next().as_deref().and_then(OsStr::to_str) {
-                    Some("auto") => Format::detect(),
-                    Some("agent") => Format::Agent,
-                    Some("ci") => Format::Ci,
-                    Some("jsonl") => Format::Jsonl,
-                    Some("terminal") => Format::Terminal,
+                    Some("auto") => None,
+                    Some("agent") => Some(Format::Agent),
+                    Some("ci") => Some(Format::Ci),
+                    Some("jsonl") => Some(Format::Jsonl),
+                    Some("terminal") => Some(Format::Terminal),
                     _ => return Err(invalid("expected auto, terminal, agent, ci or jsonl")),
                 }
             }
@@ -184,6 +184,13 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
             }
         }
     }
+    let format = format.unwrap_or_else(|| {
+        if pty {
+            Format::Terminal
+        } else {
+            Format::detect()
+        }
+    });
     let program = args
         .next()
         .ok_or_else(|| invalid("missing command after --"))?;
@@ -213,7 +220,7 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
         if let Some(path) = events {
             host = host.events(path);
         }
-        host.run(command)
+        host.run(command).map(i32::from)
     }
 }
 

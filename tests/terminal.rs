@@ -34,9 +34,8 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     if action == Action::Shell {
         command.args(["--norc", "-imc", script]);
     } else if action == Action::Pty {
-        command.args([
-            "run", "--pty", "--format", "terminal", "--", "sh", "-ec", script,
-        ]);
+        command.env("AI_AGENT", "1");
+        command.args(["run", "--pty", "--", "sh", "-ec", script]);
     } else {
         command.args([
             "run", "--format", "terminal", "--rex", "--", "sh", "-ec", script,

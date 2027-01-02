@@ -41,13 +41,19 @@ pub fn send(value: &impl serde::Serialize) -> io::Result<()> {
     if bytes.len() > MAX_RECORD {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    // As for a full Unix pipe, report delivery failure as a dropped
+    // observation. Keep malformed/oversized records as validation errors.
+    deliver(&slot, &bytes).map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e))
+}
+
+fn deliver(slot: &str, bytes: &[u8]) -> io::Result<()> {
     // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .share_mode(1 | 2)
         .security_qos_flags(0x10000)
         .open(format!(r"\\.\mailslot\clx-{slot}"))?;
-    if file.write(&bytes)? != bytes.len() {
+    if file.write(bytes)? != bytes.len() {
         return Err(io::ErrorKind::WriteZero.into());
     }
     Ok(())

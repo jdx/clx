@@ -62,7 +62,9 @@ impl Session {
                         _ => None,
                     };
                     if let Some(key) = key {
-                        self.history.extend(self.ids[key], &record);
+                        let id = self.ids[key];
+                        self.history
+                            .extend(id, self.run.activities[&id].state, &record);
                     }
                     accepted(&record);
                 } else {

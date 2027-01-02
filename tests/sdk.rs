@@ -72,3 +72,53 @@ try { await activity('Fail',()=>{throw Error()}) } catch { process.exitCode=1 }"
         }
     }
 }
+
+#[test]
+fn node_cannot_block_on_a_full_progress_pipe() {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::time::{Duration, Instant};
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let (_read, writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    let mut command = Command::new("node");
+    command
+        .env("CLX_PROTOCOL_VERSION", "1")
+        .env("CLX_PROGRESS_FD", fd.to_string())
+        .env_remove("CLX_NO_PROGRESS")
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+        import { activity } from './sdk/clx.mjs'
+        await activity('stress', job => {
+          if (!job.message('begin')) throw Error('missing activity')
+          for (let n = 0; n < 100000; n++) if (!job.message('x'.repeat(200))) return
+          throw Error('host never applied backpressure')
+        })"#,
+        ]);
+    // SAFETY: the writer stays alive across spawn. Only fcntl runs after fork.
+    unsafe {
+        command.pre_exec(move || {
+            if nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "{status}");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("worker hung on a full progress pipe")
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

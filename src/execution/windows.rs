@@ -16,7 +16,7 @@ pub fn run(
     format: Format,
     rex: bool,
     events: Option<std::ffi::OsString>,
-) -> io::Result<u8> {
+) -> io::Result<i32> {
     if format == Format::Jsonl && events.is_none() {
         return Err(io::Error::other("live jsonl requires --events FILE"));
     }
@@ -33,15 +33,18 @@ pub fn run(
         {
             command.envs(env);
         }
-        let status = command.status()?;
+        let code = match command.status() {
+            Ok(status) => exit(status),
+            Err(error) => launch_error(error)?,
+        };
         if let Some(job) = activity {
-            job.finish(if status.success() {
+            job.finish(if code == 0 {
                 clx_protocol::Completion::Success
             } else {
                 clx_protocol::Completion::Failure
             });
         }
-        return Ok(exit(status));
+        return Ok(code);
     }
     let mut file = events.map(File::create_new).transpose()?;
     let slot = format!(
@@ -71,11 +74,15 @@ pub fn run(
     // SAFETY: this is the only owner of the newly created handle.
     let mut pipe = unsafe { File::from_raw_handle(handle) };
     let mut session = Session::new(label);
-    let mut child = command
+    let launch = command
         .env("CLX_PROGRESS_SLOT", slot)
         .env("CLX_PROTOCOL_VERSION", "1")
         .env("CLX_PARENT_ID", "root")
-        .spawn()?;
+        .spawn();
+    let (mut child, launch_code) = match launch {
+        Ok(child) => (Some(child), None),
+        Err(error) => (None, Some(launch_error(error)?)),
+    };
     let start = Instant::now();
     let mut buffer = [0; clx_protocol::MAX_RECORD];
     let mut next = Duration::ZERO;
@@ -84,7 +91,10 @@ pub fn run(
     loop {
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
-        let code = child.try_wait()?.map(exit);
+        let code = match child.as_mut() {
+            Some(child) => child.try_wait()?.map(exit),
+            None => launch_code,
+        };
         for _ in 0..if code.is_some() { 4096 } else { 256 } {
             let Ok(n) = pipe.read(&mut buffer) else { break };
             if n == 0 {
@@ -99,7 +109,7 @@ pub fn run(
                     && writeln!(log, "{}", serde_json::to_string(frame).unwrap()).is_err()
                 {
                     file = None;
-                    eprintln!("clx: unable to continue recording events")
+                    let _ = writeln!(io::stderr(), "clx: unable to continue recording events");
                 }
             });
         }
@@ -129,19 +139,19 @@ pub fn run(
                     && writeln!(log, "{data}").is_err()
                 {
                     file = None;
-                    eprintln!("clx: unable to continue recording snapshots")
+                    let _ = writeln!(io::stderr(), "clx: unable to continue recording snapshots");
                 }
             } else if session.run.sequence > 1 && session.run.sequence != last {
                 if rex && format == Format::Terminal {
-                    eprint!("{}", render::rex(&session.run));
+                    let _ = write!(io::stderr(), "{}", render::rex(&session.run));
                 }
-                eprintln!("{}", render::plain(&session.run, t));
+                let _ = writeln!(io::stderr(), "{}", render::plain(&session.run, t));
                 if let Some(detail) = if code.is_some() {
                     session.history.summary(&session.run, t)
                 } else {
                     session.history.notice(&session.run, t)
                 } {
-                    eprintln!("{detail}");
+                    let _ = writeln!(io::stderr(), "{detail}");
                 }
                 last = session.run.sequence;
             }
@@ -160,6 +170,18 @@ pub fn run(
     }
 }
 
-fn exit(status: std::process::ExitStatus) -> u8 {
-    u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)
+fn exit(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
+}
+
+fn launch_error(error: io::Error) -> io::Result<i32> {
+    let code = match error.kind() {
+        io::ErrorKind::NotFound => 127,
+        io::ErrorKind::PermissionDenied => 126,
+        // ERROR_BAD_EXE_FORMAT
+        _ if error.raw_os_error() == Some(193) => 126,
+        _ => return Err(error),
+    };
+    let _ = writeln!(io::stderr(), "clx: could not start command: {error}");
+    Ok(code)
 }
