@@ -43,6 +43,17 @@ fn emit(args: Vec<String>) -> io::Result<u8> {
     if cmd == "finish" {
         use protocol::Completion;
         let id = next()?;
+        let mut rest: Vec<_> = args.collect();
+        let log = match rest.iter().position(|arg| arg == "--log") {
+            Some(i) if i + 2 == rest.len() => {
+                let log = std::path::absolute(rest.pop().unwrap())?;
+                rest.pop();
+                Some(log)
+            }
+            Some(_) => return Err(invalid("expected --log FILE at the end")),
+            None => None,
+        };
+        let mut args = rest.into_iter();
         let result = match args.next().as_deref() {
             None | Some("success") => Completion::Success,
             Some("failure") => Completion::Failure,
@@ -54,7 +65,10 @@ fn emit(args: Vec<String>) -> io::Result<u8> {
         if !protocol::valid_id(&id) || args.next().is_some() {
             return Err(invalid("expected a valid activity ID and optional outcome"));
         }
-        protocol::Frame::finish(&id, result).send()?;
+        match log {
+            Some(log) => protocol::finish_with_log(&id, result, &log)?,
+            None => protocol::Frame::finish(&id, result).send()?,
+        }
         return Ok(0);
     }
     let record = match cmd.as_str() {

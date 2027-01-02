@@ -16,6 +16,27 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
+/// Whether a finish record can name this file as the activity's log.
+pub fn valid_log(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute() && !path.contains(char::is_control)
+}
+
+/// Tells a log from one that was written later to the same path.
+#[doc(hidden)]
+pub fn log_stamp(meta: &std::fs::Metadata) -> String {
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_nanos();
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(windows)]
+    let file = 0;
+    format!("{file}-{}-{at}", meta.len())
+}
+
 /// Public aggregate counters. Names must be short identifiers, never user data.
 pub type Metrics = std::collections::BTreeMap<String, u64>;
 
@@ -45,7 +66,7 @@ pub fn valid_metrics(metrics: &Metrics) -> bool {
 #[cfg(any(unix, windows))]
 mod activity;
 #[cfg(any(unix, windows))]
-pub use activity::Activity;
+pub use activity::{Activity, finish};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

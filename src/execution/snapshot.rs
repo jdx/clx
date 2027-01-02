@@ -181,6 +181,33 @@ pub fn slowest(data: &Value, n: usize) -> Vec<Value> {
     rows
 }
 
+/// The activities that failed themselves, not the ones that only failed because of one
+/// inside them.
+#[doc(hidden)]
+pub fn failures(data: &Value) -> Vec<&Value> {
+    let failed = |a: &&Value| a["state"] == "failed" && a["result"] != "cancelled";
+    let by_id: BTreeMap<_, _> = entries(data)
+        .filter_map(|a| Some((a["id"].as_u64()?, a)))
+        .collect();
+    let mut around = std::collections::BTreeSet::new();
+    for a in entries(data).filter(failed) {
+        // An error that passes through a step can leave that step cancelled.
+        let mut parent = a["parent"].as_u64();
+        while let Some(id) = parent
+            && around.insert(id)
+        {
+            parent = by_id
+                .get(&id)
+                .filter(|a| a["result"] == "cancelled")
+                .and_then(|a| a["parent"].as_u64());
+        }
+    }
+    entries(data)
+        .filter(failed)
+        .filter(|a| a["id"].as_u64().is_some_and(|id| !around.contains(&id)))
+        .collect()
+}
+
 /// What to do about a run that failed, stalled or needs input. Advisory.
 pub fn action(data: &Value) -> Option<&'static str> {
     if data["exit_code"] == 0 || data["run"]["state"] == "done" {
@@ -206,4 +233,28 @@ pub fn action(data: &Value) -> Option<&'static str> {
 #[doc(hidden)]
 pub fn capacity_wait(a: &Value) -> bool {
     a["state"] == "running" && a["metrics"]["capacity_wait"] == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_passes_through_cancelled_steps() {
+        let d = |middle: Value| {
+            let mut middle = middle;
+            middle["id"] = 3.into();
+            middle["parent"] = 2.into();
+            json!({"activities": [
+                {"id": 2, "parent": 1, "state": "failed"}, middle,
+                {"id": 4, "parent": 3, "state": "failed"}]})
+        };
+        let ids = |d: &Value| -> Vec<_> { failures(d).iter().map(|a| a["id"].clone()).collect() };
+        assert_eq!(
+            ids(&d(json!({"state": "failed", "result": "cancelled"}))),
+            [4]
+        );
+        // A step that recovered does not explain why the one around it failed.
+        assert_eq!(ids(&d(json!({"state": "done"}))), [2, 4]);
+    }
 }

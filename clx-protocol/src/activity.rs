@@ -1,5 +1,32 @@
 use super::*;
-use std::io;
+use std::{io, path::Path};
+/// Finish an activity by its ID. `log` is the absolute path of a file that holds its
+/// output, for `clx failure`. Only the path is sent. A path that doesn't fit in a
+/// record is left out, so the activity still finishes.
+pub fn finish(id: &str, result: Completion, log: Option<&Path>) -> io::Result<()> {
+    let outcome = if result.is_success() {
+        "success"
+    } else {
+        "failure"
+    };
+    let record = serde_json::json!({
+        "event": "finish", "id": id, "outcome": outcome, "result": result,
+    });
+    if let Some(log) = log.and_then(Path::to_str).filter(|log| valid_log(log)) {
+        let mut record = record.clone();
+        record["log"] = log.into();
+        // Now, since another run can replace the file before the host reads this.
+        if let Ok(meta) = std::fs::metadata(log) {
+            record["log_stamp"] = log_stamp(&meta).into();
+        }
+        match send(&record) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+            sent => return sent,
+        }
+    }
+    send(&record)
+}
+
 /// An activity with an invocation-unique ID. Dropping an unfinished activity
 /// records cancellation. No renderer or signal handling is installed.
 #[derive(Debug)]
@@ -41,25 +68,23 @@ impl Activity {
             "event": "message", "id": self.id, "message": message, "metrics": metrics,
         }))
     }
-    fn complete(&self, result: Completion) {
-        let outcome = if result.is_success() {
-            "success"
-        } else {
-            "failure"
-        };
-        let _ = send(&serde_json::json!({
-            "event": "finish", "id": self.id, "outcome": outcome, "result": result,
-        }));
+    fn complete(&self, result: Completion, log: Option<&Path>) {
+        let _ = finish(&self.id, result, log);
     }
     pub fn finish(mut self, result: Completion) {
         self.finished = true;
-        self.complete(result);
+        self.complete(result, None);
+    }
+    /// Like `finish`, and say which file holds this activity's output.
+    pub fn finish_with_log(mut self, result: Completion, log: &Path) {
+        self.finished = true;
+        self.complete(result, Some(log));
     }
 }
 impl Drop for Activity {
     fn drop(&mut self) {
         if !self.finished {
-            self.complete(Completion::Cancelled);
+            self.complete(Completion::Cancelled, None);
         }
     }
 }

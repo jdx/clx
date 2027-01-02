@@ -399,3 +399,174 @@ fn explain_skips_failed_baselines_and_quiet_ignores_heartbeats() {
     assert_eq!(report["dependencies"]["quiet_ms"], 31000);
     assert_eq!(report["requires_human"], false);
 }
+
+#[test]
+fn a_running_command_is_found_from_another_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (work, other) = (home.join("work"), home.join("other"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    assert_eq!(json(home, &["ps"]), serde_json::json!([]));
+    let mut child = cli(home)
+        .current_dir(&work)
+        .args(["run", "--history", "--format", "agent", "--", "sh", "-ec"])
+        .arg(r#""$CLX" start --id build Build; for _ in $(seq 400); do [ -e done ] && break; sleep .05; done; "$CLX" finish build"#)
+        .spawn()
+        .unwrap();
+    let from = |args: &[&str]| -> Value {
+        let out = cli(home)
+            .current_dir(&other)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let start = Instant::now();
+    let row = loop {
+        let rows = from(&["ps"]);
+        if rows[0]["working"][0] == "Build" {
+            break rows[0].clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{rows}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["pid"], child.id());
+    assert!(row["cwd"].as_str().unwrap().ends_with("/work"));
+    let id = row["run_id"].as_str().unwrap();
+    assert_eq!(from(&["inspect", id])["activities"][0]["key"], "build");
+    fs::write(work.join("done"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(from(&["ps"]), serde_json::json!([]));
+    assert_eq!(from(&["ls"]), serde_json::json!([]));
+    assert_eq!(from(&["ls", "--all"])[0]["id"], id);
+    assert_eq!(from(&["watch", id])["exit_code"], 0);
+}
+
+#[test]
+fn a_failure_comes_with_the_end_of_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let run = cli(home)
+        .args(["run", "--history", "--format", "agent", "--", "sh", "-c"])
+        .arg(
+            r#""$CLX" start --id test test
+            "$CLX" start --id unit --parent test unit
+            "$CLX" message unit "1 failed"
+            "$CLX" finish unit failure
+            printf 'first\nassertion failed\n' > "my log"
+            "$CLX" finish test failure --log "my log"
+            exit 1"#,
+        )
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    let out = json(home, &["failure", "--last", "--lines", "1"]);
+    let failures = out["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "the step, not the task around it: {out}");
+    assert_eq!(failures[0]["path"], "test → unit");
+    // The task is still named, since it can have failed for another reason.
+    assert_eq!(out["around"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["around"][0]["path"], "test");
+    assert!(
+        out["around"][0]["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("my log")
+    );
+    assert_eq!(failures[0]["detail"], "1 failed");
+    assert_eq!(
+        failures[0]["output"],
+        serde_json::json!(["assertion failed"])
+    );
+    // A copied recording can name any file, so its logs are not read.
+    let id = out["run_id"].as_str().unwrap();
+    let history = fs::read_dir(home.join("history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    fs::copy(
+        history.path().join(format!("{id}.jsonl")),
+        home.join("copy.jsonl"),
+    )
+    .unwrap();
+    let out = json(home, &["failure", "copy.jsonl"]);
+    assert!(out["failures"][0]["output"].is_null());
+    let note = out["failures"][0]["note"].as_str().unwrap();
+    assert!(note.contains("in the history here"), "{note}");
+    assert!(
+        out["failures"][0]["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("my log")
+    );
+    fs::write(home.join("my log"), "a later run\n").unwrap();
+    let later = json(home, &["failure", "--last"]);
+    assert_eq!(later["failures"].as_array().unwrap().len(), 1, "{later}");
+    assert!(later["failures"][0]["output"].is_null(), "{later}");
+    assert_eq!(
+        later["failures"][0]["note"],
+        "the log changed after the step ended"
+    );
+    // Replaced right after the finish, while the run still goes on.
+    let script = r#""$CLX" start --id test test
+        echo mine > quick
+        "$CLX" finish test failure --log quick; echo other > quick; exit 1"#;
+    cli(home)
+        .args([
+            "run",
+            "--history",
+            "--format",
+            "agent",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap();
+    let quick = json(home, &["failure", "--last"]);
+    assert_eq!(quick["failures"].as_array().unwrap().len(), 1, "{quick}");
+    assert!(quick["failures"][0]["output"].is_null(), "{quick}");
+    assert_eq!(
+        quick["failures"][0]["note"],
+        "the log changed after the step ended"
+    );
+    assert!(
+        quick["failures"][0]["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("quick")
+    );
+}
+
+#[test]
+fn every_failed_task_around_a_step_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let script = r#"p=root
+        for i in 1 2 3 4 5 6 7 8 9; do "$CLX" start --id t$i --parent $p t$i; p=t$i; done
+        "$CLX" start --id step --parent t9 step; "$CLX" finish step failure
+        for i in 9 8 7 6 5 4 3 2 1; do "$CLX" finish t$i failure; done; exit 1"#;
+    cli(home)
+        .args([
+            "run",
+            "--history",
+            "--format",
+            "agent",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap();
+    let out = json(home, &["failure", "--last"]);
+    assert_eq!(out["failures"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["around"].as_array().unwrap().len(), 9, "{out}");
+    assert_eq!(out["omitted"], 0);
+}

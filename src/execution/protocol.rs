@@ -3,6 +3,13 @@ use super::{Count, Event, Run, State};
 pub use crate::progress::pipe::*;
 use std::collections::HashMap;
 
+// Not part of `Frame`: a relay to another machine drops it, where the path means nothing.
+#[derive(serde::Deserialize)]
+struct Log {
+    log: Option<String>,
+    log_stamp: Option<String>,
+}
+
 pub struct Session {
     pub run: Run,
     pub(super) history: super::history::History,
@@ -65,6 +72,15 @@ impl Session {
                         let id = self.ids[key];
                         self.history
                             .extend(id, self.run.activities[&id].state, &record);
+                        if matches!(record.record, Record::Finish { .. })
+                            && let Ok(Log {
+                                log: Some(log),
+                                log_stamp,
+                            }) = serde_json::from_slice(&self.line)
+                            && clx_protocol::valid_log(&log)
+                        {
+                            self.history.set_log(id, log, log_stamp);
+                        }
                     }
                     accepted(&record);
                 } else {
@@ -155,6 +171,7 @@ impl Session {
                 );
             }
             self.history.observe(&self.run, local, t, record);
+            self.history.set_key(local, id.clone());
             return Some(());
         }
         let key = match record {

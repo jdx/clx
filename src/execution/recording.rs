@@ -13,18 +13,32 @@ use std::{
 
 const RETAIN: usize = 20;
 const CAP: u64 = 8 * 1024 * 1024;
+/// For all directories together.
+const TOTAL: u64 = 512 * 1024 * 1024;
 
 pub fn enabled() -> bool {
     env::var("CLX_HISTORY").is_ok_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
 }
 
-fn directory() -> io::Result<PathBuf> {
-    let root = env::var_os("CLX_HISTORY_DIR")
+fn root() -> io::Result<PathBuf> {
+    env::var_os("CLX_HISTORY_DIR")
         .map(PathBuf::from)
         .or_else(|| env::var_os("XDG_STATE_HOME").map(|v| PathBuf::from(v).join("clx")))
         .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/state/clx")))
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("no absolute CLX history directory"))?;
+        .ok_or_else(|| io::Error::other("no absolute CLX history directory"))
+}
+
+fn private(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir()
+            && meta.mode() & 0o077 == 0
+            && meta.uid() == nix::unistd::Uid::effective().as_raw()
+    })
+}
+
+fn directory() -> io::Result<PathBuf> {
+    let root = root()?;
     let mut key = std::hash::DefaultHasher::new();
     env::current_dir()?.hash(&mut key);
     let dir = root.join(format!("{:016x}", key.finish()));
@@ -32,11 +46,7 @@ fn directory() -> io::Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir()
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != nix::unistd::Uid::effective().as_raw()
-    {
+    if !private(&dir) {
         return Err(io::Error::other("CLX history directory must be private"));
     }
     Ok(dir)
@@ -46,12 +56,50 @@ fn id_valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The recordings made in the current directory, newest first.
 pub fn list() -> io::Result<Vec<PathBuf>> {
+    let mut files = recordings(&directory()?)?;
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(files)
+}
+
+/// The recordings made in every directory, newest first.
+pub fn list_all() -> io::Result<Vec<PathBuf>> {
+    let root = match fs::read_dir(root()?) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries?,
+    };
+    let mut files = vec![];
+    for dir in root.flatten().map(|entry| entry.path()) {
+        let named = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if named && private(&dir) {
+            // Another run can remove what it prunes while this looks.
+            files.extend(recordings(&dir).unwrap_or_default());
+        }
+    }
+    files.sort_unstable_by(|a, b| b.file_name().cmp(&a.file_name()));
+    Ok(files)
+}
+
+/// Whether `path` is one of these recordings, and not a file from somewhere else.
+pub fn is_managed(path: &Path) -> bool {
+    let (Ok(path), Ok(root)) = (path.canonicalize(), root().and_then(|r| r.canonicalize())) else {
+        return false;
+    };
+    path.parent()
+        .is_some_and(|dir| dir.parent() == Some(&root) && private(dir))
+}
+
+fn recordings(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for entry in fs::read_dir(directory()?)? {
-        let entry = entry?;
+    for entry in fs::read_dir(dir)? {
+        // One that can't be read, such as a file that was just pruned, hides no others.
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if entry.file_type()?.is_file()
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
             && path.extension().is_some_and(|s| s == "jsonl")
             && path
                 .file_stem()
@@ -61,10 +109,10 @@ pub fn list() -> io::Result<Vec<PathBuf>> {
             files.push(path);
         }
     }
-    files.sort_unstable_by(|a, b| b.cmp(a));
     Ok(files)
 }
 
+/// Find a recording by its ID in any directory, or the last or previous one in this one.
 pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     match path.to_str() {
         Some(name @ ("--last" | "--previous")) => list()?
@@ -75,20 +123,35 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
                     "no matching recording here; use clx run --history or set CLX_HISTORY=1",
                 )
             }),
-        Some(id) if id_valid(id) => Ok(directory()?.join(format!("{id}.jsonl"))),
+        Some(id) if id_valid(id) => {
+            let name = format!("{id}.jsonl");
+            // It can be elsewhere, even if this directory can't have a history.
+            let here = directory().map(|dir| dir.join(&name));
+            if let Ok(here) = &here
+                && here.exists()
+            {
+                return Ok(here.clone());
+            }
+            list_all()?
+                .into_iter()
+                .find(|p| p.file_name().is_some_and(|f| *f == *name))
+                .map_or(here, Ok)
+        }
         _ => Ok(path.to_owned()),
     }
 }
 
 /// The newest earlier recording here that [`explain`](super::explain::explain)
 /// can compare `run` with, where `run` is the last snapshot of the recording `path`.
-/// `None` if there is no such run or `path` is not one of this directory's recordings.
+/// `None` if there is no such run or `path` is not a recording kept here.
 pub fn baseline(path: &Path, run: &serde_json::Value) -> Option<serde_json::Value> {
-    let files = list().ok()?;
     let target = path.canonicalize().ok()?;
-    let index = files
-        .iter()
-        .position(|p| p == path || p.canonicalize().ok().as_ref() == Some(&target))?;
+    if !is_managed(&target) {
+        return None;
+    }
+    let mut files = recordings(target.parent()?).ok()?;
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let index = files.iter().position(|p| *p == target)?;
     files
         .iter()
         .skip(index + 1)
@@ -114,7 +177,27 @@ fn create_locked(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn remove_finished(path: &Path) {
+    if let Ok(f) = File::open(path)
+        && f.try_lock().is_ok()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// The newest files that fit in `limit` stay.
+fn prune(files: Vec<PathBuf>, limit: u64) {
+    let mut total = 0u64;
+    for path in files {
+        total = total.saturating_add(fs::metadata(&path).map_or(0, |meta| meta.len()));
+        if total > limit {
+            remove_finished(&path);
+        }
+    }
+}
+
 pub struct Recorder {
+    cwd: Option<String>,
     id: String,
     file: File,
     revision: Option<u64>,
@@ -132,16 +215,15 @@ impl Recorder {
         let id = format!("{nanos:024x}{:08x}", std::process::id());
         let path = directory()?.join(format!("{id}.jsonl"));
         let file = create_locked(&path)?;
-        if let Ok(files) = list() {
-            for old in files.into_iter().skip(RETAIN) {
-                if let Ok(f) = File::open(&old)
-                    && f.try_lock().is_ok()
-                {
-                    let _ = fs::remove_file(old);
-                }
-            }
+        for old in list().unwrap_or_default().into_iter().skip(RETAIN) {
+            remove_finished(&old);
         }
+        // Leave room for this one to grow.
+        prune(list_all().unwrap_or_default(), TOTAL - CAP);
         Ok(Self {
+            cwd: env::current_dir()
+                .ok()
+                .map(|dir| dir.to_string_lossy().into_owned()),
             id,
             file,
             revision: None,
@@ -174,6 +256,8 @@ impl Recorder {
         data["seq"] = self.seq.into();
         data["run_id"] = self.id.as_str().into();
         data["exit_code"] = exit.into();
+        data["cwd"] = self.cwd.as_deref().into();
+        data["pid"] = std::process::id().into();
         if let Some(code) = exit {
             super::snapshot::finish(&mut data, code);
         }
@@ -199,7 +283,7 @@ fn scrub(value: &mut serde_json::Value, redact: fn(&str) -> String) {
             for (key, item) in map {
                 if matches!(
                     key.as_str(),
-                    "label" | "message" | "path" | "unit" | "detail"
+                    "label" | "message" | "path" | "unit" | "detail" | "cwd" | "log"
                 ) && let Some(s) = item.as_str()
                 {
                     *item = redact(s).into();
@@ -222,6 +306,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_oldest_finished_recordings_make_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = ["new", "live", "old"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                fs::write(&path, [0; 10]).unwrap();
+                path
+            })
+            .collect();
+        let live = File::open(&files[1]).unwrap();
+        live.try_lock().unwrap();
+        prune(files.clone(), 10);
+        assert!(files[0].exists());
+        assert!(files[1].exists(), "a run that is still going");
+        assert!(!files[2].exists());
+    }
+
+    #[test]
     fn visible_recordings_are_locked_and_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run.jsonl");
@@ -239,6 +342,11 @@ mod tests {
         assert!(!path.with_extension("pending").exists());
         assert_eq!(fs::read(&path).unwrap(), b"first");
         drop(writer);
-        reader.try_lock().unwrap();
+        // A process that another test is starting can hold a copy for a moment.
+        let start = std::time::Instant::now();
+        while reader.try_lock().is_err() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

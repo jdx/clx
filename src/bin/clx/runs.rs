@@ -8,6 +8,12 @@ pub(super) mod recording {
     pub fn list() -> io::Result<Vec<PathBuf>> {
         Err(invalid("provide an explicit snapshot file on Windows"))
     }
+    pub fn list_all() -> io::Result<Vec<PathBuf>> {
+        Err(invalid("recordings are kept on Unix only"))
+    }
+    pub fn is_managed(_: &Path) -> bool {
+        false
+    }
     pub fn resolve(p: &Path) -> io::Result<PathBuf> {
         if matches!(p.to_str(), Some("--last" | "--previous")) {
             return Err(invalid("provide an explicit snapshot file on Windows"));
@@ -35,9 +41,14 @@ use clx::execution::snapshot::{
 };
 pub(super) use clx::execution::snapshot::{action, latest, slowest};
 
-fn list(json: bool) -> io::Result<()> {
+fn list(all: bool, json: bool) -> io::Result<()> {
     let mut rows = vec![];
-    for path in recording::list()? {
+    let files = if all {
+        recording::list_all()?
+    } else {
+        recording::list()?
+    };
+    for path in files {
         let Ok(file) = File::open(&path) else {
             continue;
         };
@@ -54,9 +65,15 @@ fn list(json: bool) -> io::Result<()> {
         };
         let label = text(&data["run"]["label"]);
         if json {
-            rows.push(json!({"id":id,"state":state,"label":label,"elapsed_s":data["elapsed_s"],"exit_code":data["exit_code"]}))
+            rows.push(json!({"id":id,"state":state,"label":label,"elapsed_s":data["elapsed_s"],"exit_code":data["exit_code"],"cwd":data["cwd"]}))
         } else {
-            println!("{id}  {state:<12}  {}s  {label}", data["elapsed_s"])
+            let cwd = if all {
+                text(&data["cwd"])
+            } else {
+                String::new()
+            };
+            let line = format!("{id}  {state:<12}  {}s  {label}  {cwd}", data["elapsed_s"]);
+            println!("{}", line.trim_end())
         }
     }
     if json {
@@ -65,10 +82,14 @@ fn list(json: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn summary(data: &Value) -> Value {
+pub(super) fn failed(a: &Value) -> bool {
+    a["state"] == "failed" && a["result"] != "cancelled"
+}
+
+pub(super) fn summary(data: &Value) -> Value {
     let focus = entries(data)
         .find(|a| a["state"] == "blocked")
-        .or_else(|| entries(data).find(|a| a["state"] == "failed"))
+        .or_else(|| entries(data).find(|a| failed(a)))
         .or_else(|| entries(data).find(|a| capacity_wait(a) || a["state"] == "waiting"))
         .or_else(|| entries(data).find(|a| a["id"] == data["focus_id"]))
         .unwrap_or(&data["run"]);
@@ -76,7 +97,7 @@ fn summary(data: &Value) -> Value {
         "finished"
     } else if data["requires_human"] == true {
         "blocked"
-    } else if focus["state"] == "failed" {
+    } else if failed(focus) {
         "failed"
     } else if data["report"]["stall_count"].as_u64().unwrap_or(0) > 0 {
         "stalled"
@@ -100,7 +121,7 @@ fn summary(data: &Value) -> Value {
     })
 }
 
-fn show(row: &Value, json: bool) {
+pub(super) fn show(row: &Value, json: bool) {
     if json {
         println!("{row}");
         return;
@@ -389,11 +410,21 @@ fn compare(current: &Path, previous: &Path, json: bool) -> io::Result<()> {
 
 pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let mut json = false;
+    let mut all = false;
+    let mut lines = 40;
     let mut targets = vec![];
     let mut until = vec![];
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--json") => json = true,
+            Some("--all") if command == "ls" => all = true,
+            Some("--lines") if command == "failure" => {
+                lines = args
+                    .next()
+                    .and_then(|v| v.to_str()?.parse().ok())
+                    .filter(|n| (1..=1000).contains(n))
+                    .ok_or_else(|| invalid("expected --lines 1..1000"))?;
+            }
             Some("--until") if command == "watch" => {
                 let value = args
                     .next()
@@ -416,7 +447,7 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
     }
     if targets.len()
         > match command {
-            "ls" => 0,
+            "ls" | "ps" => 0,
             "explain" | "compare" => 2,
             _ => 1,
         }
@@ -424,7 +455,11 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
         return Err(invalid("too many recordings"));
     }
     if command == "ls" {
-        list(json)?;
+        list(all, json)?;
+        return Ok(0);
+    }
+    if command == "ps" {
+        super::agents::ps(json)?;
         return Ok(0);
     }
     if command == "compare" && targets.len() == 1 && targets[0] == Path::new("--previous") {
@@ -456,6 +491,7 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
                 }
             }
         }
+        "failure" => super::agents::failure(&path, lines, json)?,
         "replay" => replay(&path, json)?,
         "watch" => watch(&path, &until, json)?,
         "compare" => compare(&path, &resolve(1, "--previous")?, json)?,
