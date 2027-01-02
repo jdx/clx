@@ -654,6 +654,22 @@ enum Target {
     PtyJob,
 }
 
+impl Target {
+    // The caller keeps the process group leader unreaped throughout.
+    fn forward(self, pid: libc::pid_t, signal: libc::c_int) {
+        // SAFETY: the caller owns this child and its group.
+        unsafe {
+            libc::kill(-pid, signal);
+            // Cancellation can arrive after the job stopped but before
+            // poll observed the stop. Let its handler run before escalation.
+            if self == Self::PtyJob && matches!(signal, libc::SIGINT | libc::SIGTERM | libc::SIGHUP)
+            {
+                libc::kill(-pid, libc::SIGCONT);
+            }
+        }
+    }
+}
+
 struct SignalMonitor {
     state: Arc<Mutex<SignalState>>,
     // The join handle retains the signal registrations until display and
@@ -713,10 +729,8 @@ impl SignalMonitor {
                         })
                     };
                     if let Some(sig) = next {
-                        // SAFETY: poll holds this same lock while reaping the group leader.
-                        unsafe {
-                            libc::kill(-pid, sig);
-                        }
+                        // poll holds this same lock while reaping the group leader.
+                        target.forward(pid, sig);
                     }
                     drop(control);
                     std::thread::park_timeout(Duration::from_millis(10));
@@ -930,6 +944,41 @@ fn execute(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_before_the_first_stop_poll_runs_the_pty_jobs_handler() {
+        let mut child = Command::new("sh")
+            .args(["-c", "trap 'exit 42' TERM; kill -STOP $$; exit 9"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: observe only this child. A stop leaves the leader unreaped.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+            pid
+        );
+        assert!(libc::WIFSTOPPED(status));
+        // The monitor forwards cancellation without Foreground::poll
+        // having performed its usual stop/continue handshake.
+        Target::PtyJob.forward(pid, libc::SIGTERM);
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(42));
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("TERM handler stayed suspended");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn exit_drain_reads_the_whole_backlog_and_stops_at_the_snapshot() {
         let backlog = 1024 * 1024 + 17;
