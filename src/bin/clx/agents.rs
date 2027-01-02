@@ -1,7 +1,8 @@
 //! What is running on this machine, and why a run failed. Logs are only read, never
 //! followed from a file that did not come from a recording here.
-use super::runs::{failed, latest, recording, show, summary};
-use clx::execution::snapshot::{entries, log_stamp, paths, read_latest, text};
+use super::runs::{latest, recording, show, summary};
+use clx::execution::snapshot::{entries, failures, paths, read_latest, text};
+use clx::progress::pipe::log_stamp;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +31,10 @@ pub fn ps(json: bool) -> io::Result<()> {
         let Ok(data) = read_latest(&file) else {
             continue;
         };
+        // Another run can hold the lock of a finished one for a moment, to prune it.
+        if !data["exit_code"].is_null() {
+            continue;
+        }
         // The host samples every few seconds while nothing changes.
         let age = file
             .metadata()
@@ -102,15 +107,9 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
     let by_id: HashMap<_, _> = entries(&data)
         .filter_map(|a| Some((a["id"].as_u64()?, a)))
         .collect();
-    let inner: HashSet<_> = entries(&data)
-        .filter(|a| failed(a))
-        .filter_map(|a| a["parent"].as_u64())
-        .collect();
     let names = paths(&data);
     let own = recording::is_managed(path);
-    let all: Vec<_> = entries(&data)
-        .filter(|a| failed(a) && !a["id"].as_u64().is_some_and(|id| inner.contains(&id)))
-        .collect();
+    let all = failures(&data);
     let failures: Vec<_> = all
         .iter()
         .take(MAX_FAILURES)

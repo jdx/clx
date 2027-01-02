@@ -93,7 +93,7 @@ The equivalent helpers are `clx metrics build Cache hits=48 misses=2` and
 Add `"log":"/absolute/path"` to a finish to name a file on this machine that holds the
 activity's output. The helper is `clx finish build failure --log build.log`, and in Rust
 it is `clx_protocol::finish` or `Activity::finish_with_log`. Write the log before you
-send the finish. Only the path is recorded. A record still has to fit in 512 bytes, so
+send the finish. Later changes make it count as replaced. Only the path is recorded. A record still has to fit in 512 bytes, so
 the Rust functions and the helper leave out a path that is too long.
 
 Use `success`, `skipped` or `cached` with a successful outcome. Use `failure`

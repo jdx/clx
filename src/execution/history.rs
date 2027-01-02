@@ -114,10 +114,12 @@ impl History {
         self.timing.get_mut(&id).unwrap().key = key;
     }
 
-    pub fn set_log(&mut self, id: u32, log: String) {
-        let stamp = std::fs::metadata(&log)
-            .ok()
-            .map(|meta| super::snapshot::log_stamp(&meta));
+    pub fn set_log(&mut self, id: u32, log: String, stamp: Option<String>) {
+        // A tool that writes its own records may send none.
+        let stamp = stamp.or_else(|| {
+            let meta = std::fs::metadata(&log).ok()?;
+            Some(clx_protocol::log_stamp(&meta))
+        });
         self.timing.get_mut(&id).unwrap().log = Some((log, stamp));
     }
 

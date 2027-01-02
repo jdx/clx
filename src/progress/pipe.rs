@@ -161,6 +161,9 @@ pub fn finish_with_log(id: &str, result: Completion, log: &std::path::Path) -> i
     clx_protocol::finish(id, result, Some(log))
 }
 
+#[doc(hidden)]
+pub use clx_protocol::log_stamp;
+
 static HOST: OnceLock<String> = OnceLock::new();
 
 /// Opt in to forwarding progress to an inherited CLX/1 pipe before any

@@ -476,6 +476,25 @@ fn a_failure_comes_with_the_end_of_its_log() {
     fs::write(home.join("my log"), "a later run\n").unwrap();
     let later = json(home, &["failure", "--last"]);
     assert!(later["failures"][0]["output"].is_null(), "{later}");
+    // Replaced right after the finish, while the run still goes on.
+    let script = r#""$CLX" start --id test test
+        echo mine > quick
+        "$CLX" finish test failure --log quick; echo other > quick; exit 1"#;
+    cli(home)
+        .args([
+            "run",
+            "--history",
+            "--format",
+            "agent",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap();
+    let quick = json(home, &["failure", "--last"]);
+    assert!(quick["failures"][0]["output"].is_null(), "{quick}");
     // A copied recording can name any file, so its logs are not read.
     let id = out["run_id"].as_str().unwrap();
     let history = fs::read_dir(home.join("history"))

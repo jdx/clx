@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[derive(serde::Deserialize)]
 struct Log {
     log: Option<String>,
+    log_stamp: Option<String>,
 }
 
 pub struct Session {
@@ -72,10 +73,13 @@ impl Session {
                         self.history
                             .extend(id, self.run.activities[&id].state, &record);
                         if matches!(record.record, Record::Finish { .. })
-                            && let Ok(Log { log: Some(log) }) = serde_json::from_slice(&self.line)
+                            && let Ok(Log {
+                                log: Some(log),
+                                log_stamp,
+                            }) = serde_json::from_slice(&self.line)
                             && clx_protocol::valid_log(&log)
                         {
-                            self.history.set_log(id, log);
+                            self.history.set_log(id, log, log_stamp);
                         }
                     }
                     accepted(&record);

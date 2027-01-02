@@ -15,6 +15,10 @@ pub fn finish(id: &str, result: Completion, log: Option<&Path>) -> io::Result<()
     if let Some(log) = log.and_then(Path::to_str).filter(|log| valid_log(log)) {
         let mut record = record.clone();
         record["log"] = log.into();
+        // Now, since another run can replace the file before the host reads this.
+        if let Ok(meta) = std::fs::metadata(log) {
+            record["log_stamp"] = log_stamp(&meta).into();
+        }
         match send(&record) {
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
             sent => return sent,
