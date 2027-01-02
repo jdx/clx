@@ -1,4 +1,5 @@
 //! Unix host for CLX/1. Progress never shares a stream with command output.
+mod pty;
 use super::{
     Event, State,
     protocol::{self, Outcome, Record, Session},
@@ -54,6 +55,7 @@ pub struct Host {
     format: Format,
     events: Option<PathBuf>,
     history: bool,
+    pty: bool,
     rex: bool,
 }
 
@@ -67,6 +69,7 @@ impl Host {
             events: None,
             history: recording::enabled(),
             rex: false,
+            pty: false,
         }
     }
 
@@ -89,6 +92,13 @@ impl Host {
         self
     }
 
+    /// Give an interactive child a controlling terminal. The outer host
+    /// forwards input, output and window size. Requires all three TTYs.
+    pub fn pty(mut self, enabled: bool) -> Self {
+        self.pty = enabled;
+        self
+    }
+
     /// Opt in to Rex OSC 7501 status metadata on live terminals.
     pub fn rex(mut self, enabled: bool) -> Self {
         self.rex = enabled;
@@ -104,6 +114,7 @@ impl Host {
             format,
             events,
             history,
+            pty,
             rex,
         } = self;
         if label.trim().is_empty() {
@@ -177,7 +188,7 @@ impl Host {
         } else {
             None
         };
-        execute(command, label, format, log, rex, recorder)
+        execute(command, label, format, log, rex, recorder, pty)
     }
 }
 
@@ -478,6 +489,8 @@ impl Foreground {
         child: &mut std::process::Child,
         display: &mut Display,
         monitor: &SignalMonitor,
+        raw: &mut Option<pty::Restore>,
+        bridge: Option<&pty::Bridge>,
     ) -> io::Result<Option<ExitStatus>> {
         // Reaping and signalling must never race: the OS may reuse the pid
         // as soon as waitpid succeeds. Never hold this lock during output.
@@ -530,10 +543,12 @@ impl Foreground {
                 // cancellation, without holding this lock during I/O.
                 let state = monitor.state.lock().unwrap();
                 if state.cancel.is_none() {
+                    drop(raw.take());
                     // SAFETY: suspend only this supervisor until fg or bg.
                     unsafe {
                         libc::raise(libc::SIGSTOP);
                     }
+                    *raw = bridge.map(pty::Bridge::raw).transpose()?;
                 }
             }
             if restore && let Some(fd) = owned_terminal() {
@@ -697,6 +712,7 @@ fn execute(
     mut log: Option<File>,
     rex: bool,
     recorder: Option<Recorder>,
+    pty: bool,
 ) -> io::Result<u8> {
     if let Some(r) = &recorder {
         command.env("CLX_RUN_ID", r.id());
@@ -709,8 +725,19 @@ fn execute(
         .env("CLX_PROGRESS_FD", fd.to_string())
         .env("CLX_PARENT_ID", protocol::ROOT);
     let mut foreground = Foreground::current();
+    let mut bridge = if pty {
+        if !foreground.transferred || format != Format::Terminal {
+            return Err(io::Error::other(
+                "--pty requires a foreground terminal display",
+            ));
+        }
+        foreground.transferred = false;
+        Some(pty::Bridge::prepare(&mut command)?)
+    } else {
+        command.process_group(0);
+        None
+    };
     let transfer = foreground.transferred;
-    command.process_group(0);
     // Set inheritance only in the child. Never leak the pipe to other spawns.
     // SAFETY: fcntl is async-signal-safe; write stays alive through spawn.
     unsafe {
@@ -725,7 +752,7 @@ fn execute(
         });
     }
     let live = format == Format::Terminal;
-    if live {
+    if live && !pty {
         command.stderr(Stdio::piped());
         if io::stdout().is_terminal() {
             command.stdout(Stdio::piped());
@@ -744,6 +771,7 @@ fn execute(
         ..Display::default()
     };
     display.record(&session, 0, None);
+    let mut raw = bridge.as_ref().map(pty::Bridge::raw).transpose()?;
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -755,6 +783,7 @@ fn execute(
             return result;
         }
     };
+    drop(command);
     drop(write);
     let setup = (|| -> io::Result<_> {
         foreground.enable_writes()?;
@@ -779,7 +808,19 @@ fn execute(
     let status = loop {
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
-        let result = foreground.poll(&mut child, &mut display, &monitor)?;
+        let result = foreground.poll(
+            &mut child,
+            &mut display,
+            &monitor,
+            &mut raw,
+            bridge.as_ref(),
+        )?;
+        if let Some(bridge) = &mut bridge {
+            if result.is_none() {
+                bridge.input();
+            }
+            bridge.output(&mut display, result.is_some());
+        }
         drain(&mut pipe, result.is_some(), |bytes| {
             session.feed_frames(elapsed, bytes, |event| {
                 if format != Format::Jsonl
@@ -818,6 +859,7 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    drop(raw);
     drop(foreground);
     let cancellation = monitor.cancellation();
     let exit = cancellation.map_or_else(|| code(status), |sig| 128 + sig as u8);

@@ -41,3 +41,12 @@ pub fn valid_metrics(metrics: &Metrics) -> bool {
             .keys()
             .all(|k| k != "elapsed_ms" && k.len() <= 32 && valid_id(k))
 }
+
+#[cfg(any(unix, windows))]
+mod activity;
+#[cfg(any(unix, windows))]
+pub use activity::Activity;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;

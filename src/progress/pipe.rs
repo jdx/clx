@@ -91,6 +91,7 @@ pub fn valid_id(id: &str) -> bool {
     clx_protocol::valid_id(id)
 }
 
+#[cfg(unix)]
 pub fn descriptor() -> Option<i32> {
     clx_protocol::descriptor()
 }
@@ -160,7 +161,11 @@ static HOST: OnceLock<String> = OnceLock::new();
 /// jobs start. The caller must keep the inherited descriptor open.
 pub fn attach() -> bool {
     let parent = parent();
-    if descriptor().is_none() || !valid_id(&parent) || super::is_disabled() {
+    #[cfg(unix)]
+    let missing = descriptor().is_none();
+    #[cfg(windows)]
+    let missing = clx_protocol::slot().is_none();
+    if missing || !valid_id(&parent) || super::is_disabled() {
         return false;
     }
     HOST.get_or_init(|| parent);

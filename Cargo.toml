@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/jdx/clx"
 readme = "README.md"
 homepage = "https://clx.jdx.dev"
-include = ["src/**", "examples/**", "tests/**", "README.md", "execution.md", "protocol.md", "v4.md", "LICENSE*"]
+include = ["src/**", "sdk/**", "examples/**", "tests/**", "README.md", "execution.md", "protocol.md", "v4.md", "LICENSE*"]
 rust-version = "1.97"
 
 [features]
@@ -38,7 +38,7 @@ unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4"
-nix = { version = "0.32", features = ["signal", "user"] }
+nix = { version = "0.32", features = ["signal", "user", "term"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -54,3 +54,6 @@ required-features = ["log"]
 
 [profile.dev]
 debug = 1
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Mailslots"] }

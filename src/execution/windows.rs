@@ -1,0 +1,165 @@
+//! Windows host. Leave all console handles alone and print append-only
+//! milestones, so a redraw cannot overwrite diagnostics or a prompt.
+use super::{Event, Format, State, protocol::Session, render};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::windows::io::FromRawHandle,
+    process::Command,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Mailslots::CreateMailslotW};
+
+pub fn run(
+    mut command: Command,
+    label: String,
+    format: Format,
+    rex: bool,
+    events: Option<std::ffi::OsString>,
+) -> io::Result<u8> {
+    if format == Format::Jsonl && events.is_none() {
+        return Err(io::Error::other("live jsonl requires --events FILE"));
+    }
+    if clx_protocol::slot().is_some() {
+        if events.is_some() {
+            return Err(io::Error::other(
+                "only the outermost host can record events",
+            ));
+        }
+        let activity = clx_protocol::Activity::start(&label);
+        if let Some(env) = activity
+            .as_ref()
+            .and_then(clx_protocol::Activity::child_env)
+        {
+            command.envs(env);
+        }
+        let status = command.status()?;
+        if let Some(job) = activity {
+            job.finish(if status.success() {
+                clx_protocol::Completion::Success
+            } else {
+                clx_protocol::Completion::Failure
+            });
+        }
+        return Ok(exit(status));
+    }
+    let mut file = events.map(File::create_new).transpose()?;
+    let slot = format!(
+        "{:032x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            ^ (u128::from(std::process::id()) << 80)
+    );
+    let name: Vec<_> = format!(r"\\.\mailslot\clx-{slot}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: name is terminated. A zero timeout makes each read nonblocking.
+    let handle = unsafe {
+        CreateMailslotW(
+            name.as_ptr(),
+            clx_protocol::MAX_RECORD as u32,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: this is the only owner of the newly created handle.
+    let mut pipe = unsafe { File::from_raw_handle(handle) };
+    let mut session = Session::new(label);
+    let mut child = command
+        .env("CLX_PROGRESS_SLOT", slot)
+        .env("CLX_PROTOCOL_VERSION", "1")
+        .env("CLX_PARENT_ID", "root")
+        .spawn()?;
+    let start = Instant::now();
+    let mut buffer = [0; clx_protocol::MAX_RECORD];
+    let mut next = Duration::ZERO;
+    let mut last = 0;
+    let mut seq = 0u64;
+    loop {
+        let elapsed = start.elapsed();
+        let t = elapsed.as_secs() as u32;
+        let code = child.try_wait()?.map(exit);
+        for _ in 0..if code.is_some() { 4096 } else { 256 } {
+            let Ok(n) = pipe.read(&mut buffer) else { break };
+            if n == 0 {
+                break;
+            }
+            if !buffer[..n].ends_with(b"\n") {
+                continue;
+            }
+            session.feed_frames(elapsed, &buffer[..n], |frame| {
+                if format != Format::Jsonl
+                    && let Some(log) = file.as_mut()
+                    && writeln!(log, "{}", serde_json::to_string(frame).unwrap()).is_err()
+                {
+                    file = None;
+                    eprintln!("clx: unable to continue recording events")
+                }
+            });
+        }
+        session.tick(elapsed);
+        if let Some(code) = code {
+            session.run.apply(
+                t,
+                Event::Update {
+                    id: 1,
+                    state: if code == 0 {
+                        State::Done
+                    } else {
+                        State::Failed
+                    },
+                    detail: format!("exit {code}"),
+                    count: None,
+                },
+            );
+        }
+        if code.is_some() || elapsed >= next {
+            if format == Format::Jsonl {
+                let mut data = session.snapshot(t);
+                seq += 1;
+                data["seq"] = seq.into();
+                data["exit_code"] = serde_json::json!(code);
+                if let Some(log) = file.as_mut()
+                    && writeln!(log, "{data}").is_err()
+                {
+                    file = None;
+                    eprintln!("clx: unable to continue recording snapshots")
+                }
+            } else if session.run.sequence > 1 && session.run.sequence != last {
+                if rex && format == Format::Terminal {
+                    eprint!("{}", render::rex(&session.run));
+                }
+                eprintln!("{}", render::plain(&session.run, t));
+                if let Some(detail) = if code.is_some() {
+                    session.history.summary(&session.run, t)
+                } else {
+                    session.history.notice(&session.run, t)
+                } {
+                    eprintln!("{detail}");
+                }
+                last = session.run.sequence;
+            }
+            next = elapsed
+                + match format {
+                    Format::Agent => Duration::from_secs(30),
+                    Format::Ci => Duration::from_secs(5),
+                    Format::Jsonl => Duration::from_millis(250),
+                    Format::Terminal => Duration::from_secs(1),
+                };
+        }
+        if let Some(code) = code {
+            return Ok(code);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn exit(status: std::process::ExitStatus) -> u8 {
+    u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)
+}

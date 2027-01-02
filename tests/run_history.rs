@@ -333,3 +333,51 @@ fn compare_keeps_literal_arrows_separate_from_parent_paths() {
             .any(|r| r["components"] == serde_json::json!(["build → compile"]) && r["delta"] == 3)
     );
 }
+
+#[test]
+fn explain_skips_failed_baselines_and_quiet_ignores_heartbeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for code in ["0", "2", "0"] {
+        let out = cli(home)
+            .env("STATUS", code)
+            .args([
+                "run",
+                "--history",
+                "--",
+                "sh",
+                "-ec",
+                r#""$CLX" start --id a Test; "$CLX" finish a; exit "$STATUS""#,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code.parse().unwrap()));
+    }
+    let runs = json(home, &["ls"]);
+    let explain = json(home, &["explain", "--last"]);
+    assert_eq!(explain["baseline_id"], runs[2]["id"]);
+    assert!(explain["previous_ms"].is_number());
+
+    use clx::execution::protocol::Session;
+    let mut session = Session::new("run".into());
+    session.feed(
+        1,
+        b"{\"event\":\"start\",\"id\":\"a\",\"label\":\"Compile\"}\n",
+        |_| {},
+    );
+    for time in [2, 24, 33] {
+        session.feed(
+            time,
+            b"{\"event\":\"message\",\"id\":\"a\",\"message\":\"same\"}\n",
+            |_| {},
+        );
+    }
+    let data = session.snapshot(33);
+    assert_eq!(data["report"]["quiet_ms"], 31000);
+    assert_eq!(data["activities"][0]["start_ms"], 1000);
+    std::fs::write(home.join("quiet"), format!("{data}\n")).unwrap();
+    let report = json(home, &["watch", "quiet", "--until", "quiet"]);
+    assert_eq!(report["matched"], "quiet");
+    assert_eq!(report["dependencies"]["quiet_ms"], 31000);
+    assert_eq!(report["requires_human"], false);
+}

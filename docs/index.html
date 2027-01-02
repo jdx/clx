@@ -80,7 +80,7 @@ clx = "4"</code></pre>
 </section>
 <section id="commands">
 <h2>Run a command</h2>
-<p>On macOS and Linux, wrap a command in <code>clx run</code>. Each worker reports its own progress. The outermost host draws the rows. Windows supports the demos and standalone Rust jobs.</p>
+<p>On macOS and Linux, wrap a command in <code>clx run</code>. Each worker reports its own progress. The outermost host draws the rows. On Windows the host prints milestones and leaves the console connected.</p>
 <pre data-lang="Shell"><code>clx run -- sh -ec '
   clx start --id docs --total 2 "Build docs"
   clx message docs "Render pages"
@@ -191,11 +191,14 @@ clx inspect run.jsonl --json</code></pre>
 <p>To expand only the failed steps, use <code>clx inspect run.jsonl --failures</code> on the <a href="https://github.com/jdx/clx">main branch</a>. Add <code>--json</code> for activity paths, the last public progress messages and a suggested next action.</p>
 <p>Run <code>clx inspect run.jsonl</code> in another shell while the command runs. You can see which tasks need input, which are waiting for another task, and whether a transfer has gone 15 seconds without receiving bytes. The final snapshot includes the exit code, slowest operations, retries and failures. Snapshots include public progress messages and leave command output on its original streams.</p>
 <h3>Run history on Unix</h3>
+<p>Use <code>clx explain --last</code> to compare against the last matching success and find the longest chain of work linked by dependency waits. Add <code>--pty</code> to <code>clx run</code> for interactive terminal input.</p>
+<p>Windows hosts accept local workers and explicit JSONL files. <a href="https://github.com/jdx/clx/tree/main/sdk">Worker libraries</a> are available for Python, JavaScript and shell.</p>
 <p>On the main branch, add <code>--history</code> to keep private snapshots for this directory. In another shell, use <code>watch</code> to wait for a blocked step, a failure or the end of the run. Add <code>--json</code> to read the reason and the command’s exit code.</p>
 <pre data-lang="Shell"><code>clx run --history -- ./ci.sh
 clx ls
 clx watch --last --until blocked,failed,finished --json
 clx inspect --last --slowest 5
+clx explain --last
 clx replay --last
 # After two runs
 clx compare --last --previous</code></pre>
@@ -220,8 +223,8 @@ set_output(ProgressOutput::Text);</code></pre>
 </section>
 <section id="protocol">
 <h2>CLX/1 protocol</h2>
-<p>Rust jobs can call <code>clx::progress::pipe::attach()</code> at startup on Unix, then add <code>.activity("Build docs")</code> to a job builder. The parent sees only public labels, counts, status and explicit <code>activity_message()</code> details.</p>
-<p>Other languages need only an inherited pipe. This Python worker reports a two-step job under the current task. Run it with <code>clx run -- python3 worker.py</code>.</p>
+<p>Rust jobs can call <code>clx::progress::pipe::attach()</code> at startup on Unix or Windows, then add <code>.activity("Build docs")</code> to a job builder. The parent sees only public labels, counts, status and explicit <code>activity_message()</code> details.</p>
+<p>On Unix any language can write to the inherited pipe. This Python worker reports a two-step job under the current task. Run it with <code>clx run -- python3 worker.py</code>.</p>
 <pre data-lang="worker.py"><code>import json, os, time
 
 fd = os.getenv("CLX_PROGRESS_FD") if os.getenv("CLX_PROTOCOL_VERSION") == "1" else None

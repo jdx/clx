@@ -1,13 +1,27 @@
 //! Read-only commands. Captured labels and details are data, not terminal markup.
+pub(super) mod explain;
 use super::invalid;
-use clx::execution::recording;
+#[cfg(unix)]
+pub(super) use clx::execution::recording;
+#[cfg(windows)]
+pub(super) mod recording {
+    use super::*;
+    pub fn list() -> io::Result<Vec<PathBuf>> {
+        Err(invalid("provide an explicit snapshot file on Windows"))
+    }
+    pub fn resolve(p: &Path) -> io::Result<PathBuf> {
+        if matches!(p.to_str(), Some("--last" | "--previous")) {
+            return Err(invalid("provide an explicit snapshot file on Windows"));
+        }
+        Ok(p.to_owned())
+    }
+}
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::File,
     io::{self, BufRead, BufReader, Read},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -51,7 +65,11 @@ fn last_complete(file: &File) -> io::Result<Option<Value>> {
         // One positional read cannot splice together bytes from before
         // and after truncation. On a short read, re-sample the file size.
         tail.resize((end - start) as usize, 0);
-        if file.read_at(&mut tail, start)? != tail.len() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(file, &mut tail, start)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, &mut tail, start)?;
+        if read != tail.len() {
             return Ok(None);
         }
         let mut lines = tail.rsplit(|b| *b == b'\n');
@@ -211,10 +229,15 @@ pub fn action(data: &Value) -> Option<&'static str> {
     }
 }
 
+fn capacity_wait(a: &Value) -> bool {
+    a["state"] == "running" && a["metrics"]["capacity_wait"] == 1
+}
+
 fn summary(data: &Value) -> Value {
     let focus = entries(data)
         .find(|a| a["state"] == "blocked")
         .or_else(|| entries(data).find(|a| a["state"] == "failed"))
+        .or_else(|| entries(data).find(|a| capacity_wait(a) || a["state"] == "waiting"))
         .or_else(|| entries(data).find(|a| a["id"] == data["focus_id"]))
         .unwrap_or(&data["run"]);
     let state = if !data["exit_code"].is_null() {
@@ -235,11 +258,12 @@ fn summary(data: &Value) -> Value {
         .unwrap_or_else(|| text(&focus["label"]));
     json!({
         "run_id": data["run_id"], "seq": data["seq"], "elapsed_s": data["elapsed_s"],
-        "state": state, "activity": path, "reason": focus["kind"],
+        "state": state, "activity": path, "reason": if capacity_wait(focus) {json!("capacity")} else {focus["kind"].clone()},
         "on": focus["on"], "waiting_for": focus["on"].as_u64().and_then(|id| names.get(&id)),
         "detail": focus["detail"], "count": focus["count"], "metrics": focus["metrics"],
         "requires_human": data["requires_human"], "exit_code": data["exit_code"],
         "failures": data["report"]["failures"], "stalls": data["report"]["stall_count"],
+        "dependencies": explain::diagnosis(data),
         "action": action(data),
     })
 }
@@ -254,7 +278,11 @@ fn show(row: &Value, json: bool) {
         detail = format!("waiting for #{} {}", id, text(&row["waiting_for"]));
     }
     if let Some(reason) = row["reason"].as_str() {
-        detail = format!("needs {}", text(&Value::from(reason)))
+        detail = if reason == "capacity" {
+            format!("waiting for capacity · {detail}")
+        } else {
+            format!("needs {}", text(&Value::from(reason)))
+        }
     }
     if let Some(code) = row["exit_code"].as_i64() {
         detail = format!("exit {code}")
@@ -365,9 +393,11 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
         managed = data["run_id"].is_string();
         if last.as_ref() != Some(&data["seq"]) || last == Some(Value::Null) {
             last = Some(data["seq"].clone());
-            let row = summary(&data);
+            let mut row = summary(&data);
             let finish = row["state"] == "finished";
-            let hit = until.iter().any(|trigger| match trigger.as_str() {
+            let matched = until.iter().find(|trigger| match trigger.as_str() {
+                "waiting" => entries(&data).any(|a| a["state"] == "waiting" || capacity_wait(a)),
+                "quiet" => data["report"]["quiet_ms"].as_u64().unwrap_or(0) >= 30000,
                 "stalled" => row["stalls"].as_u64().unwrap_or(0) > 0,
                 "failed" => {
                     row["failures"].as_u64().unwrap_or(0) > 0
@@ -375,7 +405,18 @@ fn watch(path: &Path, until: &[String], json: bool) -> io::Result<()> {
                 }
                 _ => row["state"] == trigger.as_str(),
             });
+            let hit = matched.is_some();
+            if let Some(trigger) = matched {
+                row["matched"] = json!(trigger);
+                if !finish
+                    && matches!(trigger.as_str(), "quiet" | "waiting")
+                    && row["state"] == "running"
+                {
+                    row["state"] = json!(trigger);
+                }
+            }
             let mut key = row.clone();
+            key["dependencies"]["quiet_ms"] = Value::Null;
             key["seq"] = Value::Null;
             key["elapsed_s"] = Value::Null;
             if hit || finish || (until.is_empty() && previous.as_ref() != Some(&key)) {
@@ -527,7 +568,10 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
                     .and_then(|v| v.into_string().ok())
                     .ok_or_else(|| invalid("missing watch conditions"))?;
                 for key in value.split(',') {
-                    if !matches!(key, "blocked" | "failed" | "stalled" | "finished") {
+                    if !matches!(
+                        key,
+                        "blocked" | "failed" | "stalled" | "waiting" | "quiet" | "finished"
+                    ) {
                         return Err(invalid("unknown watch condition"));
                     }
                     until.push(key.to_owned());
@@ -541,7 +585,7 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
     if targets.len()
         > match command {
             "ls" => 0,
-            "compare" => 2,
+            "explain" | "compare" => 2,
             _ => 1,
         }
     {
@@ -564,6 +608,10 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
     };
     let path = resolve(0, "--last")?;
     match command {
+        "explain" => {
+            let previous = targets.get(1).map(|p| recording::resolve(p)).transpose()?;
+            explain::run(&path, previous.as_deref(), json)?;
+        }
         "replay" => replay(&path, json)?,
         "watch" => watch(&path, &until, json)?,
         "compare" => compare(&path, &resolve(1, "--previous")?, json)?,

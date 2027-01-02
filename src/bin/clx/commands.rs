@@ -1,6 +1,6 @@
 use super::invalid;
 use clx::execution::{
-    Blocker, Format, Host,
+    Blocker, Format,
     protocol::{self, Record},
 };
 use std::{
@@ -151,12 +151,17 @@ fn number(value: &str) -> io::Result<u64> {
 pub fn run(args: Vec<OsString>) -> io::Result<u8> {
     let mut args = args.into_iter();
     let mut format = Format::detect();
+    let mut pty = false;
     let mut rex = std::env::var("CLX_REX").as_deref() == Ok("1");
     let mut events = None;
+    #[cfg(unix)]
     let mut history = clx::execution::recording::enabled();
+    #[cfg(windows)]
+    let mut history = false;
     loop {
         match args.next().as_deref().and_then(OsStr::to_str) {
             Some("--") => break,
+            Some("--pty") => pty = true,
             Some("--history") => history = true,
             Some("--rex") => rex = true,
             Some("--events") => {
@@ -189,11 +194,27 @@ pub fn run(args: Vec<OsString>) -> io::Result<u8> {
         .into_owned();
     let mut command = Command::new(program);
     command.args(args);
-    let mut host = Host::new(label).format(format).rex(rex).history(history);
-    if let Some(path) = events {
-        host = host.events(path);
+    #[cfg(windows)]
+    {
+        if pty || history {
+            return Err(invalid(
+                "use --format jsonl --events FILE on Windows without --pty or --history",
+            ));
+        }
+        clx::execution::windows::run(command, label, format, rex, events)
     }
-    host.run(command)
+    #[cfg(unix)]
+    {
+        let mut host = clx::execution::Host::new(label)
+            .pty(pty)
+            .format(format)
+            .rex(rex)
+            .history(history);
+        if let Some(path) = events {
+            host = host.events(path);
+        }
+        host.run(command)
+    }
 }
 
 /// Inspect a live or finished snapshot file without consuming the worker's
@@ -202,7 +223,7 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let path = args
         .next()
         .ok_or_else(|| invalid("expected snapshot file or --last"))?;
-    let path = clx::execution::recording::resolve(Path::new(&path))?;
+    let path = super::runs::recording::resolve(Path::new(&path))?;
     let (mut json, mut failures, mut slowest) = (false, false, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -255,6 +276,7 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         .flatten()
         .filter_map(|item| item["id"].as_u64())
         .collect::<std::collections::HashSet<_>>();
+    data["dependencies"] = super::runs::explain::diagnosis(&data);
     let action = super::runs::action(&data);
     data["action"] = serde_json::json!(action);
     let order: std::collections::HashMap<_, _> = data["report"]["failure_ids"]

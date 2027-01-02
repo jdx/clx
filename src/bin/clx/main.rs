@@ -1,6 +1,6 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod commands;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runs;
 use clx::execution::{Run, State, demo, render};
 use std::{
@@ -14,11 +14,12 @@ use std::{
 const HELP: &str = "clx — one progress display for a process tree
 
 Usage
-  clx run [--history] [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
+  clx run [--pty] [--history] [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
   clx ls [--json]
   clx inspect FILE|ID|--last [--failures | --slowest N] [--json]
-  clx watch [FILE|ID|--last] [--until blocked,failed,stalled,finished] [--json]
+  clx watch [FILE|ID|--last] [--until blocked,failed,stalled,waiting,quiet,finished] [--json]
   clx replay [FILE|ID|--last] [--json]
+  clx explain [FILE|ID|--last] [BASELINE] [--json]
   clx compare [--last --previous] [--json]
   clx demo <fleet|install|build|check> [--at SECONDS] [--speed FACTOR] [--format MODE] [--rex]
 
@@ -37,6 +38,7 @@ Report progress from a child
 
 Options
   --format MODE  auto (default), terminal, ci, agent or jsonl
+  --pty          Give an interactive Unix child a controlling terminal
   --history      Keep private progress snapshots here (also CLX_HISTORY=1)
   --events FILE  Save worker records to a new file, or snapshots in jsonl mode
   --rex          Send OSC 7501 status on a live terminal (also CLX_REX=1 for run)
@@ -46,7 +48,7 @@ Options
   -V, --version  Print the installed version
   -h, --help     Show this help
 
-Run and helpers use the Unix CLX/1 pipe. Standalone helpers are silent.
+Run and helpers use the CLX/1 channel on Unix and Windows. Standalone helpers are silent.
 Progress goes to stderr. Live jsonl requires --events FILE so stdout stays
 available to the command. Demos use synthetic data and emit JSONL on stdout.
 The check demo intentionally exits 1.";
@@ -81,13 +83,13 @@ fn run() -> io::Result<u8> {
         println!("{HELP}");
         return Ok(0);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     match env::args_os()
         .nth(1)
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
-        Some(c @ ("ls" | "watch" | "compare" | "replay")) => {
+        Some(c @ ("explain" | "ls" | "watch" | "compare" | "replay")) => {
             return runs::run(c, env::args_os().skip(2));
         }
         Some("inspect") => return commands::inspect(env::args_os().skip(2)),
@@ -108,7 +110,7 @@ fn run() -> io::Result<u8> {
         }
         _ => {}
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if cmd.as_deref() != Some(std::ffi::OsStr::new("demo")) {
         return Err(invalid("live commands require a Unix progress pipe"));
     }

@@ -11,6 +11,7 @@ enum Action {
     Resume,
     Wait,
     Shell,
+    Pty,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -32,6 +33,10 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     command.env_remove("CLX_PROGRESS_FD");
     if action == Action::Shell {
         command.args(["--norc", "-imc", script]);
+    } else if action == Action::Pty {
+        command.args([
+            "run", "--pty", "--format", "terminal", "--", "sh", "-ec", script,
+        ]);
     } else {
         command.args([
             "run", "--format", "terminal", "--rex", "--", "sh", "-ec", script,
@@ -53,7 +58,7 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         String::from_utf8(bytes).unwrap()
     });
     let deadline = Instant::now() + Duration::from_secs(8);
-    if action == Action::Shell {
+    if action == Action::Shell || action == Action::Pty {
         writeln!(writer, "answer").unwrap();
     }
     if action == Action::Cancel {
@@ -109,8 +114,11 @@ fn foreground_worker_reads_stdin_and_receives_host_cancellation() {
         sh -c '
             read line && test "$line" = hello || exit 33
             trap "echo worker-stopped; exit 0" TERM
+            # Start sleep before advertising readiness. Otherwise TERM can
+            # arrive during fork and leave the trap waiting for a new sleep.
+            sleep 15 &
             echo worker-ready
-            sleep 15
+            wait
         '
         echo shell-finished
     "#,
@@ -287,4 +295,21 @@ fn stalled_terminal_does_not_delay_cancellation() {
     drop(pair.master);
     drain.join().unwrap();
     assert_eq!(result.trim(), "ready");
+}
+
+#[test]
+fn pty_preserves_child_terminal_input_and_progress() {
+    let (code, out) = terminal(
+        r#"test -t 0 && test -t 1 && test -t 2 || exit 8
+"$CLX" start --id p --total 2 Interactive
+"$CLX" advance p
+sleep 0.3
+printf "Answer? "
+read -r value
+echo "got:$value"
+"$CLX" finish p"#,
+        Action::Pty,
+    );
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.contains("got:answer") && out.contains("1/2"), "{out:?}");
 }

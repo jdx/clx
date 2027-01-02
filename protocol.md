@@ -1,6 +1,6 @@
 # CLX/1 · local progress over a pipe
 
-CLX/1 connects cooperating Unix processes. The parent starts a command with
+CLX/1 connects cooperating processes on Unix and Windows. The parent starts a command with
 an inherited pipe for public progress. The command keeps its normal exit
 status and stdout contract. CLX messages do not execute commands, grant
 permissions or ask the host to answer prompts.
@@ -12,6 +12,10 @@ permissions or ask the host to answer prompts.
 | `CLX_PROTOCOL_VERSION` | Exactly `1` |
 | `CLX_PROGRESS_FD` | Decimal file descriptor for the write end, at least 3 |
 | `CLX_PARENT_ID` | Default parent of new activities, initially `root` |
+
+On Windows, replace `CLX_PROGRESS_FD` with `CLX_PROGRESS_SLOT`, a 32-digit
+hexadecimal identifier for a local mailslot. Prefer the CLI helpers or the
+Rust producer. Write a single complete record per message.
 
 If the version is missing or unsupported, use standalone output or remain
 silent. Never send progress JSON to stdout as a fallback. The outermost
@@ -74,6 +78,11 @@ sample. The latest nonempty map replaces the previous map, and `reset`
 clears it. Use up to 12 unsigned 64-bit values with identifier keys up to
 32 bytes long. The key `elapsed_ms` is reserved for host timing.
 
+Set `capacity_wait` to 1 while a running activity waits for an execution slot,
+memory, disk space or a worktree. Include `running` and `ahead` for a queue.
+Send `capacity_wait` set to 0 when work resumes. This wakes
+`watch --until waiting` without requesting human intervention.
+
 ```jsonl
 {"event":"message","id":"build","message":"Cache","metrics":{"hits":48,"misses":2}}
 {"event":"finish","id":"build","outcome":"success","result":"cached"}
@@ -92,7 +101,7 @@ uses `writeSync`, [Bash](examples/ci.sh) calls the CLI helpers, and
 [Rust](examples/worker.rs) uses the clx job adapter. For low-level records, use `clx::progress::pipe::send`.
 
 For a Rust worker without a renderer, use the `clx-protocol` crate
-(Rust 1.95+, Unix). The activity is absent when the process runs standalone.
+(Rust 1.95+, Unix and Windows). The activity is absent when the process runs standalone.
 
 ```rust
 use clx_protocol::{Activity, Completion};
@@ -115,7 +124,7 @@ Dropping an unfinished activity reports cancellation. A running public
 `activity_metrics(message, metrics)`. Pass the environment to each child
 separately so concurrent commands keep their own parents.
 
-A runtime may close extra descriptors when launching a child. Environment
+On Unix, a runtime may close extra descriptors when launching a child. Environment
 variables alone are insufficient. For Python on Unix, explicitly pass
 `pass_fds=(fd,)` to `subprocess.run`. For Node, preserve the inherited
 descriptor number in the child's `stdio` array.
@@ -149,7 +158,8 @@ group until the job resumes. Workers that detach into a separate process group a
 ## Event files
 
 The outermost host can opt into `--events FILE`. It creates a new private
-file and writes normalized accepted records. This file contains neither
+file and writes normalized accepted records. On Windows the file inherits
+the directory permissions, so use a private directory. This file contains neither
 timing nor the host exit status. It differs from the simulated
 `clx demo --format jsonl` snapshots. There is no network transport,
 Windows handle negotiation, remote event authentication or approval flow.
@@ -173,6 +183,10 @@ code, including 126 or 127 when a command could not launch. Previous snapshots h
 An activity still running at that point did not report completion.
 Neither file includes command output. Applications must keep secrets out
 of labels, messages and units.
+
+Newer snapshots include `start_ms` and, when applicable, cumulative `wait_ms`
+and `waited_on` (up to 16 distinct dependency IDs per activity).
+`report.quiet_ms` measures time since public activity last changed.
 
 The host writes a heartbeat after five seconds without a change. The
 optional `report` object contains up to three slowest leaf activities,
