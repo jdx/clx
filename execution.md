@@ -6,8 +6,8 @@ command you supply. The demos only replay synthetic events.
 
 Install from this checkout with `cargo install --path . --locked`.
 The Rust library and
-binary ship in the same crate and require Rust 1.97 or newer. The live
-pipe works on Unix. The demos also run on Windows.
+binary ship in the same crate and require Rust 1.97 or newer. Live progress uses
+a pipe on Unix and a local mailslot on Windows.
 
 ## Run a mixed-language project
 
@@ -87,6 +87,52 @@ the latest 20, skipping active writers. At 8 MiB the writer starts over with
 a fresh snapshot marked `truncated`. Replay then covers only the retained
 part of the run.
 
+## Explain a run
+
+```sh
+clx explain --last
+clx explain current.jsonl baseline.jsonl --json
+clx watch --last --until waiting,blocked,quiet,failed,finished --json
+```
+
+With managed history, `explain` looks back for a successful recording with
+the same root label and top-level activity labels. Supply a second file or ID
+to choose a baseline. The comparison ranks absolute timing changes across
+matching paths. Inclusive times for parent and child overlap.
+
+The critical path is the longest chain of reported dependency waits weighted
+by each activity's elapsed time outside waits. Missing waits, cycles and
+unreported scheduler dependencies limit the result. Separately, the observed
+finish path starts with the last finishing leaf and works backwards through
+non-overlapping leaves. Leaves with reported waits are omitted from this
+estimate and from the timing changes because the duration includes waiting.
+The final summary ranks leaf work after subtracting reported waits.
+The timing estimate doesn't establish dependencies.
+Older recordings without start times show the longest leaf instead.
+
+`waiting` matches an explicit dependency or a reported capacity wait.
+For example, Entrepôt reports a queue position while it waits for a slot.
+`quiet` matches 30 seconds without
+a change in activity, details, counts or metrics. A heartbeat by itself
+doesn't count. Silence is not a request to intervene. Inspect and watch JSON
+include a bounded list of current waits and downstream activities that waited
+on failed work. A dependent can recover or complete successfully.
+
+## Terminal input and Windows
+
+On a foreground Unix terminal, `clx run --pty -- COMMAND` gives the child a
+controlling terminal. Input and resize events go to the child. Its stdout and
+stderr share the PTY. CLX pauses redraw during partial prompts and alternate
+screen output. For a mise task that needs terminal input, try
+`clx run --pty -- mise run --output interleave build`. Use ordinary pipe
+mode for redirected streams or machine-readable results.
+
+On Windows, `clx run -- COMMAND` accepts local worker events through a
+mailslot and prints milestones while leaving console streams connected.
+Use `clx run --format jsonl --events run.jsonl -- COMMAND` and supply that
+filename to `watch`, `inspect`, `explain` or `replay`. Managed history,
+`--last` and `--pty` are Unix-only.
+
 ## Instrument a shell script
 
 Put the built executable on PATH and run the script under `clx run`.
@@ -147,7 +193,7 @@ See [live snapshots](protocol.md#live-snapshots) for the fields.
 
 ## Connect a Rust CLI
 
-Use a path dependency on this checkout or add `clx = "4"` after release. On Unix call
+Use a path dependency on this checkout or add `clx = "4"` after release. Call
 `clx::progress::pipe::attach()` before starting any jobs. It returns false
 without a compatible host, so the same binary can run on its own.
 

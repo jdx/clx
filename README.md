@@ -41,6 +41,11 @@ An agent can use `clx watch --until blocked,failed,finished --json` to wait
 for a change that needs attention. See [run history](execution.md#keep-and-inspect-a-run)
 for retention and privacy details.
 
+Run `clx explain --last` to compare a recorded run with its last successful
+match. On Unix, try `clx run --pty -- COMMAND` for an interactive child.
+Windows supports local workers and explicit JSONL files. See the
+[worker libraries](sdk/README.md) for Python, JavaScript and shell examples.
+
 The [execution guide](execution.md) covers embedding a host and joining
 it from Rust. See [CLX/1](protocol.md) to implement a worker without
 installing a library, or [migrating to v4](v4.md) to upgrade from clx 3.

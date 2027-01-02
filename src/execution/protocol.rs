@@ -62,7 +62,9 @@ impl Session {
                         _ => None,
                     };
                     if let Some(key) = key {
-                        self.history.extend(self.ids[key], &record);
+                        let id = self.ids[key];
+                        self.history
+                            .extend(id, self.run.activities[&id].state, &record);
                     }
                     accepted(&record);
                 } else {
@@ -86,6 +88,11 @@ impl Session {
         let mut data = super::render::live_snapshot(&self.run, t);
         data["elapsed_ms"] = self.history.time_ms.max(u64::from(t) * 1000).into();
         data["report"] = self.history.report(&self.run, t);
+        data["report"]["quiet_ms"] = self
+            .history
+            .time_ms
+            .saturating_sub(self.history.last_change_ms)
+            .into();
         data["rejected"] = self.rejected.into();
         for item in data["activities"].as_array_mut().unwrap() {
             self.history.annotate(item, t);
@@ -202,7 +209,7 @@ impl Session {
                     return None;
                 }
             }
-            Message { message, .. } => detail = message.clone(),
+            Message { message, .. } => detail = super::single_line(message.clone()),
             Finish { outcome, .. } => {
                 state = if *outcome == Outcome::Success {
                     State::Done
@@ -213,6 +220,12 @@ impl Session {
                 // Only Reset discards it, and finishing never fabricates 100%.
             }
             _ => return None,
+        }
+        if let Some(c) = &mut count {
+            c.unit = super::single_line(std::mem::take(&mut c.unit));
+        }
+        if state != a.state || count != a.count || detail != a.detail {
+            self.history.last_change_ms = self.history.time_ms;
         }
         self.run.apply(
             t,

@@ -330,7 +330,7 @@ mod flex;
 mod format;
 mod job;
 mod output;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod pipe;
 mod render;
 pub(crate) use render::rendered_height;

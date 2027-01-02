@@ -11,6 +11,11 @@ enum Action {
     Resume,
     Wait,
     Shell,
+    Pty,
+    PtyResume,
+    PtyHandler,
+    PtyCancel,
+    PtySignal,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -32,6 +37,16 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     command.env_remove("CLX_PROGRESS_FD");
     if action == Action::Shell {
         command.args(["--norc", "-imc", script]);
+    } else if matches!(
+        action,
+        Action::Pty
+            | Action::PtyResume
+            | Action::PtyHandler
+            | Action::PtyCancel
+            | Action::PtySignal
+    ) {
+        command.env("AI_AGENT", "1");
+        command.args(["run", "--pty", "--", "sh", "-ec", script]);
     } else {
         command.args([
             "run", "--format", "terminal", "--rex", "--", "sh", "-ec", script,
@@ -53,7 +68,7 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         String::from_utf8(bytes).unwrap()
     });
     let deadline = Instant::now() + Duration::from_secs(8);
-    if action == Action::Shell {
+    if action == Action::Shell || action == Action::Pty {
         writeln!(writer, "answer").unwrap();
     }
     if action == Action::Cancel {
@@ -66,7 +81,29 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         // SAFETY: this is the unreaped host we just spawned.
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
     }
-    if action == Action::Resume {
+    if matches!(
+        action,
+        Action::PtyResume | Action::PtyHandler | Action::PtyCancel | Action::PtySignal
+    ) {
+        if rx.recv_timeout(Duration::from_secs(4)).is_err() {
+            let _ = child.kill();
+            panic!("PTY worker did not start");
+        }
+        if action == Action::PtySignal {
+            let pid = child.process_id().unwrap() as i32;
+            // SAFETY: this is our unreaped outer supervisor.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTSTP) }, 0);
+        } else {
+            writer.write_all(&[26]).unwrap();
+        }
+        if action == Action::PtyHandler {
+            writeln!(writer, "continue").unwrap();
+        }
+    }
+    if matches!(
+        action,
+        Action::Resume | Action::PtyResume | Action::PtyCancel | Action::PtySignal
+    ) {
         let pid = child.process_id().unwrap() as i32;
         loop {
             let mut status = 0;
@@ -82,9 +119,15 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        if action == Action::PtyCancel {
+            // SAFETY: the supervisor is stopped and unreaped.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        }
         // SAFETY: the supervisor is stopped and unreaped.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-        writeln!(writer, "resumed").unwrap();
+        if action != Action::PtyCancel {
+            writeln!(writer, "resumed").unwrap();
+        }
     }
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -109,8 +152,11 @@ fn foreground_worker_reads_stdin_and_receives_host_cancellation() {
         sh -c '
             read line && test "$line" = hello || exit 33
             trap "echo worker-stopped; exit 0" TERM
+            # Start sleep before advertising readiness. Otherwise TERM can
+            # arrive during fork and leave the trap waiting for a new sleep.
+            sleep 15 &
             echo worker-ready
-            sleep 15
+            wait
         '
         echo shell-finished
     "#,
@@ -287,4 +333,74 @@ fn stalled_terminal_does_not_delay_cancellation() {
     drop(pair.master);
     drain.join().unwrap();
     assert_eq!(result.trim(), "ready");
+}
+
+#[test]
+fn pty_preserves_child_terminal_input_and_progress() {
+    let (code, out) = terminal(
+        r#"test -t 0 && test -t 1 && test -t 2 || exit 8
+"$CLX" start --id p --total 2 Interactive
+"$CLX" advance p
+sleep 0.3
+printf "Answer? "
+read -r value
+echo "got:$value"
+"$CLX" finish p"#,
+        Action::Pty,
+    );
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.contains("got:answer") && out.contains("1/2"), "{out:?}");
+}
+
+#[test]
+fn pty_suspend_key_stops_and_resumes_the_direct_child() {
+    let (code, out) = terminal(
+        r#"echo worker-ready; read -r answer; echo "got:$answer""#,
+        Action::PtyResume,
+    );
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.contains("got:resumed"), "{out:?}");
+}
+
+#[test]
+fn pty_keeps_raw_newlines_and_drains_final_burst() {
+    let (code, out) = terminal(
+        r#"stty -opost; printf '\033[3G\nX'; awk 'BEGIN{for(i=0;i<65536;i++)printf "Q"}'"#,
+        Action::Pty,
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("\x1b[3G\nX"));
+    assert_eq!(out.matches('Q').count(), 65536);
+}
+
+#[test]
+fn pty_respects_custom_suspend_dispositions() {
+    for (handler, expected) in [("echo handled; exit 0", "handled"), ("", "ignored")] {
+        let (code, out) = terminal(
+            &format!("trap '{handler}' TSTP; echo worker-ready; read -r answer; echo ignored"),
+            Action::PtyHandler,
+        );
+        assert_eq!(code, 0, "{out:?}");
+        assert!(out.contains(expected), "{out:?}");
+    }
+}
+
+#[test]
+fn cancelling_a_suspended_pty_reaches_the_command() {
+    let (code, out) = terminal(
+        "trap 'echo worker-stopped; exit 0' TERM; echo worker-ready; read -r answer",
+        Action::PtyCancel,
+    );
+    assert_eq!(code, 143, "{out:?}");
+    assert!(out.contains("worker-stopped"), "{out:?}");
+}
+
+#[test]
+fn external_suspend_reaches_the_foreground_pty_job() {
+    let (code, out) = terminal(
+        "trap 'echo worker-continued' CONT; echo worker-ready; read -r answer || true",
+        Action::PtySignal,
+    );
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.contains("worker-continued"), "{out:?}");
 }

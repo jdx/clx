@@ -1,4 +1,5 @@
 //! Unix host for CLX/1. Progress never shares a stream with command output.
+mod pty;
 use super::{
     Event, State,
     protocol::{self, Outcome, Record, Session},
@@ -89,6 +90,26 @@ impl Host {
         self
     }
 
+    /// Run an interactive command in a controlling terminal. Supply the
+    /// matching clx executable to keep the session leader separate from
+    /// the foreground job. Requires terminal stdin, stdout and stderr.
+    /// Nested hosts use the existing terminal and progress channel.
+    pub fn run_pty(
+        self,
+        clx: impl AsRef<std::ffi::OsStr>,
+        program: impl AsRef<std::ffi::OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> io::Result<u8> {
+        if protocol::descriptor().is_some() {
+            let mut command = Command::new(program);
+            command.args(args);
+            return self.run(command);
+        }
+        let mut session = Command::new(clx);
+        session.arg("__pty-job").arg(program).args(args);
+        self.run_inner(session, true)
+    }
+
     /// Opt in to Rex OSC 7501 status metadata on live terminals.
     pub fn rex(mut self, enabled: bool) -> Self {
         self.rex = enabled;
@@ -98,7 +119,11 @@ impl Host {
     /// Supervise a command in a dedicated CLI process and return its shell
     /// exit code. The supervisor owns terminal and signal handling for the
     /// run. Use inherited stdio. Live terminal streams are piped for redraws.
-    pub fn run(self, mut command: Command) -> io::Result<u8> {
+    pub fn run(self, command: Command) -> io::Result<u8> {
+        self.run_inner(command, false)
+    }
+
+    fn run_inner(self, mut command: Command, pty: bool) -> io::Result<u8> {
         let Self {
             label,
             format,
@@ -177,7 +202,7 @@ impl Host {
         } else {
             None
         };
-        execute(command, label, format, log, rex, recorder)
+        execute(command, label, format, log, rex, recorder, pty)
     }
 }
 
@@ -478,6 +503,8 @@ impl Foreground {
         child: &mut std::process::Child,
         display: &mut Display,
         monitor: &SignalMonitor,
+        raw: &mut Option<pty::Restore>,
+        bridge: Option<&pty::Bridge>,
     ) -> io::Result<Option<ExitStatus>> {
         // Reaping and signalling must never race: the OS may reuse the pid
         // as soon as waitpid succeeds. Never hold this lock during output.
@@ -530,10 +557,12 @@ impl Foreground {
                 // cancellation, without holding this lock during I/O.
                 let state = monitor.state.lock().unwrap();
                 if state.cancel.is_none() {
+                    drop(raw.take());
                     // SAFETY: suspend only this supervisor until fg or bg.
                     unsafe {
                         libc::raise(libc::SIGSTOP);
                     }
+                    *raw = bridge.map(pty::Bridge::raw).transpose()?;
                 }
             }
             if restore && let Some(fd) = owned_terminal() {
@@ -618,6 +647,29 @@ struct SignalState {
     finished: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    Command,
+    PtySession,
+    PtyJob,
+}
+
+impl Target {
+    // The caller keeps the process group leader unreaped throughout.
+    fn forward(self, pid: libc::pid_t, signal: libc::c_int) {
+        // SAFETY: the caller owns this child and its group.
+        unsafe {
+            libc::kill(-pid, signal);
+            // Cancellation can arrive after the job stopped but before
+            // poll observed the stop. Let its handler run before escalation.
+            if self == Self::PtyJob && matches!(signal, libc::SIGINT | libc::SIGTERM | libc::SIGHUP)
+            {
+                libc::kill(-pid, libc::SIGCONT);
+            }
+        }
+    }
+}
+
 struct SignalMonitor {
     state: Arc<Mutex<SignalState>>,
     // The join handle retains the signal registrations until display and
@@ -626,7 +678,12 @@ struct SignalMonitor {
 }
 
 impl SignalMonitor {
-    fn start(pid: libc::pid_t, mut signals: signal_hook::iterator::Signals) -> io::Result<Self> {
+    fn start(
+        pid: libc::pid_t,
+        mut signals: signal_hook::iterator::Signals,
+        target: Target,
+    ) -> io::Result<Self> {
+        let grace = Duration::from_secs(if target == Target::PtyJob { 1 } else { 2 });
         let state = Arc::new(Mutex::new(SignalState::default()));
         let shared = state.clone();
         let worker = std::thread::Builder::new()
@@ -647,23 +704,33 @@ impl SignalMonitor {
                         }
                     }
                     let next = if let Some((_, deadline)) = control.cancel {
-                        if cancel.is_some() || Instant::now() >= deadline || exited(pid) {
+                        if Instant::now() >= deadline
+                            || exited(pid)
+                            || (cancel.is_some() && target != Target::PtySession)
+                        {
                             control.forced = true;
                             Some(libc::SIGKILL)
+                        } else if target == Target::PtySession {
+                            // The session leader must be running to forward
+                            // cancellation and reap its separate job group.
+                            // A concurrent Ctrl-Z may have just stopped it.
+                            Some(cancel.unwrap_or(libc::SIGCONT))
                         } else {
                             None
                         }
                     } else if let Some(sig) = cancel {
-                        control.cancel = Some((sig, Instant::now() + Duration::from_secs(2)));
+                        control.cancel = Some((sig, Instant::now() + grace));
                         Some(sig)
                     } else {
-                        stop.then_some(libc::SIGSTOP)
+                        stop.then_some(if target != Target::Command {
+                            libc::SIGTSTP
+                        } else {
+                            libc::SIGSTOP
+                        })
                     };
                     if let Some(sig) = next {
-                        // SAFETY: poll holds this same lock while reaping the group leader.
-                        unsafe {
-                            libc::kill(-pid, sig);
-                        }
+                        // poll holds this same lock while reaping the group leader.
+                        target.forward(pid, sig);
                     }
                     drop(control);
                     std::thread::park_timeout(Duration::from_millis(10));
@@ -697,6 +764,7 @@ fn execute(
     mut log: Option<File>,
     rex: bool,
     recorder: Option<Recorder>,
+    pty: bool,
 ) -> io::Result<u8> {
     if let Some(r) = &recorder {
         command.env("CLX_RUN_ID", r.id());
@@ -709,8 +777,19 @@ fn execute(
         .env("CLX_PROGRESS_FD", fd.to_string())
         .env("CLX_PARENT_ID", protocol::ROOT);
     let mut foreground = Foreground::current();
+    let mut bridge = if pty {
+        if !foreground.transferred || format != Format::Terminal {
+            return Err(io::Error::other(
+                "--pty requires a foreground terminal display",
+            ));
+        }
+        foreground.transferred = false;
+        Some(pty::Bridge::prepare(&mut command)?)
+    } else {
+        command.process_group(0);
+        None
+    };
     let transfer = foreground.transferred;
-    command.process_group(0);
     // Set inheritance only in the child. Never leak the pipe to other spawns.
     // SAFETY: fcntl is async-signal-safe; write stays alive through spawn.
     unsafe {
@@ -725,7 +804,7 @@ fn execute(
         });
     }
     let live = format == Format::Terminal;
-    if live {
+    if live && !pty {
         command.stderr(Stdio::piped());
         if io::stdout().is_terminal() {
             command.stdout(Stdio::piped());
@@ -744,6 +823,7 @@ fn execute(
         ..Display::default()
     };
     display.record(&session, 0, None);
+    let mut raw = bridge.as_ref().map(pty::Bridge::raw).transpose()?;
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -755,12 +835,21 @@ fn execute(
             return result;
         }
     };
+    drop(command);
     drop(write);
     let setup = (|| -> io::Result<_> {
         foreground.enable_writes()?;
         let stdout = child.stdout.take().map(reader).transpose()?;
         let stderr = child.stderr.take().map(reader).transpose()?;
-        let monitor = SignalMonitor::start(child.id() as _, signals)?;
+        let monitor = SignalMonitor::start(
+            child.id() as _,
+            signals,
+            if pty {
+                Target::PtySession
+            } else {
+                Target::Command
+            },
+        )?;
         Ok((stdout, stderr, monitor))
     })();
     let (mut stdout, mut stderr, monitor) = match setup {
@@ -779,7 +868,19 @@ fn execute(
     let status = loop {
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
-        let result = foreground.poll(&mut child, &mut display, &monitor)?;
+        let result = foreground.poll(
+            &mut child,
+            &mut display,
+            &monitor,
+            &mut raw,
+            bridge.as_ref(),
+        )?;
+        if let Some(bridge) = &mut bridge {
+            if result.is_none() {
+                bridge.input();
+            }
+            bridge.output(&mut display, result.is_some());
+        }
         drain(&mut pipe, result.is_some(), |bytes| {
             session.feed_frames(elapsed, bytes, |event| {
                 if format != Format::Jsonl
@@ -818,6 +919,7 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    drop(raw);
     drop(foreground);
     let cancellation = monitor.cancellation();
     let exit = cancellation.map_or_else(|| code(status), |sig| 128 + sig as u8);
@@ -842,6 +944,41 @@ fn execute(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_before_the_first_stop_poll_runs_the_pty_jobs_handler() {
+        let mut child = Command::new("sh")
+            .args(["-c", "trap 'exit 42' TERM; kill -STOP $$; exit 9"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: observe only this child. A stop leaves the leader unreaped.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+            pid
+        );
+        assert!(libc::WIFSTOPPED(status));
+        // The monitor forwards cancellation without Foreground::poll
+        // having performed its usual stop/continue handshake.
+        Target::PtyJob.forward(pid, libc::SIGTERM);
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(42));
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("TERM handler stayed suspended");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn exit_drain_reads_the_whole_backlog_and_stops_at_the_snapshot() {
         let backlog = 1024 * 1024 + 17;

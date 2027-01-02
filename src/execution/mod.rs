@@ -39,7 +39,7 @@ pub enum Blocker {
     Question,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Count {
     pub done: u64,
     pub total: u64,
@@ -187,12 +187,14 @@ impl Run {
             .unwrap_or(root)
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod history;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod protocol;
 #[cfg(unix)]
 pub mod recording;
+#[cfg(windows)]
+pub mod windows;
 
 #[cfg(unix)]
 mod host;

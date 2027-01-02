@@ -8,6 +8,9 @@ const RECENT: usize = 12;
 
 #[derive(Default)]
 struct Timing {
+    waited_on: Vec<u32>,
+    wait_since: Option<u64>,
+    wait_ms: u64,
     start: u32,
     start_ms: u64,
     end_ms: Option<u64>,
@@ -29,6 +32,7 @@ pub(super) struct History {
     recent: VecDeque<(u32, u32, String)>,
     pub revision: u64,
     pub time_ms: u64,
+    pub last_change_ms: u64,
     notice: Option<(u32, String)>,
 }
 
@@ -64,11 +68,38 @@ fn waiting_count(run: &Run, id: u32) -> usize {
     count
 }
 
+impl Timing {
+    // A dependency and a capacity constraint can overlap. Measure their
+    // union once, including a metric-only change on a running activity.
+    fn update_wait(&mut self, state: State, now_ms: u64) {
+        let waiting = matches!(state, State::Waiting { .. })
+            || (state == State::Running && self.metrics.get("capacity_wait") == Some(&1));
+        if waiting {
+            self.wait_since.get_or_insert(now_ms);
+        } else if let Some(start) = self.wait_since.take() {
+            self.wait_ms += now_ms.saturating_sub(start);
+        }
+    }
+
+    fn durations(&self, now_ms: u64) -> (u64, u64) {
+        let end = self.end_ms.unwrap_or(now_ms);
+        let ongoing = self.wait_since.map_or(0, |start| end.saturating_sub(start));
+        (
+            end.saturating_sub(self.start_ms),
+            self.wait_ms.saturating_add(ongoing),
+        )
+    }
+}
+
 impl History {
-    pub fn extend(&mut self, id: u32, frame: &super::protocol::Frame) {
+    pub fn extend(&mut self, id: u32, state: State, frame: &super::protocol::Frame) {
         let timing = self.timing.get_mut(&id).unwrap();
         if !frame.metrics.is_empty() || matches!(frame.record, Record::Reset { .. }) {
+            if timing.metrics != frame.metrics {
+                self.last_change_ms = self.time_ms;
+            }
             timing.metrics.clone_from(&frame.metrics);
+            timing.update_wait(state, self.time_ms);
         }
         if matches!(frame.record, Record::Finish { .. }) {
             timing.end_ms = Some(self.time_ms);
@@ -85,11 +116,16 @@ impl History {
         } else {
             t
         };
+        item["start_ms"] = m.start_ms.into();
+        if !m.waited_on.is_empty() {
+            item["waited_on"] = json!(m.waited_on);
+        }
         item["elapsed_s"] = end.saturating_sub(m.start).into();
-        let end_ms = m
-            .end_ms
-            .unwrap_or_else(|| self.time_ms.max(u64::from(t) * 1000));
-        item["elapsed_ms"] = end_ms.saturating_sub(m.start_ms).into();
+        let (elapsed, waited) = m.durations(self.time_ms.max(u64::from(t) * 1000));
+        if waited > 0 || !m.waited_on.is_empty() {
+            item["wait_ms"] = waited.into();
+        }
+        item["elapsed_ms"] = elapsed.into();
         if !m.metrics.is_empty() {
             item["metrics"] = json!(m.metrics);
         }
@@ -108,6 +144,7 @@ impl History {
     pub fn observe(&mut self, run: &Run, id: u32, t: u32, event: &Record) {
         let a = &run.activities[&id];
         if let Record::Start { .. } = event {
+            self.last_change_ms = self.time_ms;
             if let Some(parent) = a.parent.and_then(|p| self.timing.get_mut(&p)) {
                 parent.leaf = false;
             }
@@ -122,6 +159,13 @@ impl History {
             );
         }
         let timing = self.timing.get_mut(&id).unwrap();
+        timing.update_wait(a.state, self.time_ms);
+        if let State::Waiting { on } = a.state
+            && timing.waited_on.len() < 16
+            && !timing.waited_on.contains(&on)
+        {
+            timing.waited_on.push(on);
+        }
         let bytes = a
             .count
             .as_ref()
@@ -229,7 +273,11 @@ impl History {
             };
             let elapsed = end.saturating_sub(m.start);
             if m.leaf && elapsed > 0 {
-                slow.push((std::cmp::Reverse(elapsed), id));
+                let (total, waited) = m.durations(self.time_ms.max(u64::from(t) * 1000));
+                let work = total.saturating_sub(waited) / 1000;
+                if work > 0 {
+                    slow.push((std::cmp::Reverse(work), id, elapsed, waited));
+                }
             }
             let pause = if m.stalled {
                 m.longest.max(t.saturating_sub(m.last_byte))
@@ -244,7 +292,9 @@ impl History {
         let slowest = slow
             .into_iter()
             .take(3)
-            .map(|(std::cmp::Reverse(s), id)| json!({"id":id,"path":path(run,id),"elapsed_s":s}))
+            .map(|(std::cmp::Reverse(work), id, elapsed, waited)| {
+                json!({"id":id,"path":path(run,id),"elapsed_s":elapsed,"work_s":work,"wait_ms":waited})
+            })
             .collect::<Vec<_>>();
         let recent = self
             .recent
@@ -275,7 +325,11 @@ impl History {
         let mut parts = vec![];
         if t >= 5 {
             for item in data["slowest"].as_array().unwrap() {
-                parts.push(format!("{} {}s", item["path"].as_str()?, item["elapsed_s"]));
+                let mut line = format!("{} {}s", item["path"].as_str()?, item["work_s"]);
+                if let Some(wait) = item["wait_ms"].as_u64().filter(|ms| *ms >= 1000) {
+                    line.push_str(&format!(" (+{}s waiting)", wait / 1000));
+                }
+                parts.push(line);
             }
         }
         if let Some(name) = data["longest_pause"]["path"].as_str() {
@@ -293,6 +347,57 @@ impl History {
 #[cfg(test)]
 mod tests {
     use crate::execution::protocol::Session;
+
+    #[test]
+    fn capacity_wait_does_not_count_as_work() {
+        let mut s = Session::new("remote".into());
+        s.feed(
+            0,
+            br#"{"event":"start","id":"a","label":"unit"}
+{"event":"message","id":"a","message":"queued","metrics":{"capacity_wait":1}}
+"#,
+            |_| {},
+        );
+        assert_eq!(s.snapshot(12)["activities"][0]["wait_ms"], 12000);
+        s.feed(
+            60,
+            br#"{"event":"message","id":"a","message":"running","metrics":{"capacity_wait":0}}
+"#,
+            |_| {},
+        );
+        assert_eq!(s.snapshot(61)["activities"][0]["wait_ms"], 60000);
+        assert_eq!(
+            s.history.summary(&s.run, 61).as_deref(),
+            Some("unit 1s (+60s waiting)")
+        );
+    }
+
+    #[test]
+    fn waiting_for_a_long_step_is_not_slow_work() {
+        let mut s = Session::new("lint".into());
+        s.feed(
+            0,
+            br#"{"event":"start","id":"a","label":"compile"}
+{"event":"start","id":"b","label":"verify"}
+{"event":"waiting","id":"b","on":"a"}
+"#,
+            |_| {},
+        );
+        assert_eq!(
+            s.history.summary(&s.run, 13).as_deref(),
+            Some("compile 13s")
+        );
+        s.feed(
+            13,
+            br#"{"event":"resume","id":"b"}
+"#,
+            |_| {},
+        );
+        assert_eq!(
+            s.history.summary(&s.run, 15).as_deref(),
+            Some("compile 15s · verify 2s (+13s waiting)")
+        );
+    }
 
     #[test]
     fn same_second_failures_keep_finish_order_across_both_limits() {

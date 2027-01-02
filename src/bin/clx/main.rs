@@ -1,12 +1,11 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod commands;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runs;
 use clx::execution::{Run, State, demo, render};
 use std::{
     env,
     io::{self, IsTerminal, Write},
-    process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -14,11 +13,12 @@ use std::{
 const HELP: &str = "clx — one progress display for a process tree
 
 Usage
-  clx run [--history] [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
+  clx run [--pty] [--history] [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
   clx ls [--json]
   clx inspect FILE|ID|--last [--failures | --slowest N] [--json]
-  clx watch [FILE|ID|--last] [--until blocked,failed,stalled,finished] [--json]
+  clx watch [FILE|ID|--last] [--until blocked,failed,stalled,waiting,quiet,finished] [--json]
   clx replay [FILE|ID|--last] [--json]
+  clx explain [FILE|ID|--last] [BASELINE] [--json]
   clx compare [--last --previous] [--json]
   clx demo <fleet|install|build|check> [--at SECONDS] [--speed FACTOR] [--format MODE] [--rex]
 
@@ -37,6 +37,7 @@ Report progress from a child
 
 Options
   --format MODE  auto (default), terminal, ci, agent or jsonl
+  --pty          Give an interactive Unix child a controlling terminal
   --history      Keep private progress snapshots here (also CLX_HISTORY=1)
   --events FILE  Save worker records to a new file, or snapshots in jsonl mode
   --rex          Send OSC 7501 status on a live terminal (also CLX_REX=1 for run)
@@ -46,7 +47,7 @@ Options
   -V, --version  Print the installed version
   -h, --help     Show this help
 
-Run and helpers use the Unix CLX/1 pipe. Standalone helpers are silent.
+Run and helpers use the CLX/1 channel on Unix and Windows. Standalone helpers are silent.
 Progress goes to stderr. Live jsonl requires --events FILE so stdout stays
 available to the command. Demos use synthetic data and emit JSONL on stdout.
 The check demo intentionally exits 1.";
@@ -58,9 +59,16 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-fn run() -> io::Result<u8> {
+fn run() -> io::Result<i32> {
     let mut argv = env::args_os().skip(1);
     let cmd = argv.next();
+    #[cfg(unix)]
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("__pty-job")) {
+        let mut job =
+            std::process::Command::new(argv.next().ok_or_else(|| invalid("missing PTY job"))?);
+        job.args(argv);
+        return clx::execution::Host::run_pty_job(job).map(i32::from);
+    }
     if matches!(
         cmd.as_deref().and_then(|s| s.to_str()),
         Some("-V" | "--version")
@@ -81,16 +89,16 @@ fn run() -> io::Result<u8> {
         println!("{HELP}");
         return Ok(0);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     match env::args_os()
         .nth(1)
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
-        Some(c @ ("ls" | "watch" | "compare" | "replay")) => {
-            return runs::run(c, env::args_os().skip(2));
+        Some(c @ ("explain" | "ls" | "watch" | "compare" | "replay")) => {
+            return runs::run(c, env::args_os().skip(2)).map(i32::from);
         }
-        Some("inspect") => return commands::inspect(env::args_os().skip(2)),
+        Some("inspect") => return commands::inspect(env::args_os().skip(2)).map(i32::from),
         Some("run") => return commands::run(env::args_os().skip(2).collect()),
         Some(
             "metrics" | "start" | "progress" | "advance" | "message" | "finish" | "waiting"
@@ -104,11 +112,12 @@ fn run() -> io::Result<u8> {
                             .map_err(|_| invalid("expected UTF-8 arguments"))
                     })
                     .collect::<io::Result<_>>()?,
-            );
+            )
+            .map(i32::from);
         }
         _ => {}
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if cmd.as_deref() != Some(std::ffi::OsStr::new("demo")) {
         return Err(invalid("live commands require a Unix progress pipe"));
     }
@@ -261,18 +270,19 @@ fn run() -> io::Result<u8> {
             std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(factor)));
         }
     }
-    Ok(u8::from(run.root().state == State::Failed))
+    Ok(i32::from(run.root().state == State::Failed))
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(code) => code.into(),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+fn main() {
+    let code = match run() {
+        Ok(code) => code,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
         Err(e) => {
-            eprintln!("clx: {e}\nTry clx --help");
-            2.into()
+            let _ = writeln!(io::stderr(), "clx: {e}\nTry clx --help");
+            2
         }
-    }
+    };
+    std::process::exit(code);
 }
 
 #[test]
