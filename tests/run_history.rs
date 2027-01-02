@@ -473,9 +473,36 @@ fn a_failure_comes_with_the_end_of_its_log() {
         failures[0]["output"],
         serde_json::json!(["assertion failed"])
     );
+    // A copied recording can name any file, so its logs are not read.
+    let id = out["run_id"].as_str().unwrap();
+    let history = fs::read_dir(home.join("history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    fs::copy(
+        history.path().join(format!("{id}.jsonl")),
+        home.join("copy.jsonl"),
+    )
+    .unwrap();
+    let out = json(home, &["failure", "copy.jsonl"]);
+    assert!(out["failures"][0]["output"].is_null());
+    let note = out["failures"][0]["note"].as_str().unwrap();
+    assert!(note.contains("in the history here"), "{note}");
+    assert!(
+        out["failures"][0]["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("my log")
+    );
     fs::write(home.join("my log"), "a later run\n").unwrap();
     let later = json(home, &["failure", "--last"]);
+    assert_eq!(later["failures"].as_array().unwrap().len(), 1, "{later}");
     assert!(later["failures"][0]["output"].is_null(), "{later}");
+    assert_eq!(
+        later["failures"][0]["note"],
+        "the log changed after the step ended"
+    );
     // Replaced right after the finish, while the run still goes on.
     let script = r#""$CLX" start --id test test
         echo mine > quick
@@ -494,25 +521,16 @@ fn a_failure_comes_with_the_end_of_its_log() {
         .output()
         .unwrap();
     let quick = json(home, &["failure", "--last"]);
+    assert_eq!(quick["failures"].as_array().unwrap().len(), 1, "{quick}");
     assert!(quick["failures"][0]["output"].is_null(), "{quick}");
-    // A copied recording can name any file, so its logs are not read.
-    let id = out["run_id"].as_str().unwrap();
-    let history = fs::read_dir(home.join("history"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    fs::copy(
-        history.path().join(format!("{id}.jsonl")),
-        home.join("copy.jsonl"),
-    )
-    .unwrap();
-    let out = json(home, &["failure", "copy.jsonl"]);
-    assert!(out["failures"][0]["output"].is_null());
+    assert_eq!(
+        quick["failures"][0]["note"],
+        "the log changed after the step ended"
+    );
     assert!(
-        out["failures"][0]["log"]
+        quick["failures"][0]["log"]
             .as_str()
             .unwrap()
-            .ends_with("my log")
+            .ends_with("quick")
     );
 }
