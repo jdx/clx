@@ -55,7 +55,6 @@ pub struct Host {
     format: Format,
     events: Option<PathBuf>,
     history: bool,
-    pty: Option<Target>,
     rex: bool,
 }
 
@@ -69,7 +68,6 @@ impl Host {
             events: None,
             history: recording::enabled(),
             rex: false,
-            pty: None,
         }
     }
 
@@ -92,18 +90,24 @@ impl Host {
         self
     }
 
-    /// Give an interactive child a controlling terminal. The outer host
-    /// forwards input, output and window size. Requires all three TTYs.
-    pub fn pty(mut self, enabled: bool) -> Self {
-        self.pty = enabled.then_some(Target::Command);
-        self
-    }
-
-    /// The CLI session leader forwards signals to a separate job group.
-    #[doc(hidden)]
-    pub fn pty_session(mut self) -> Self {
-        self.pty = Some(Target::PtySession);
-        self
+    /// Run an interactive command in a controlling terminal. Supply the
+    /// matching clx executable to keep the session leader separate from
+    /// the foreground job. Requires terminal stdin, stdout and stderr.
+    /// Nested hosts use the existing terminal and progress channel.
+    pub fn run_pty(
+        self,
+        clx: impl AsRef<std::ffi::OsStr>,
+        program: impl AsRef<std::ffi::OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> io::Result<u8> {
+        if protocol::descriptor().is_some() {
+            let mut command = Command::new(program);
+            command.args(args);
+            return self.run(command);
+        }
+        let mut session = Command::new(clx);
+        session.arg("__pty-job").arg(program).args(args);
+        self.run_inner(session, true)
     }
 
     /// Opt in to Rex OSC 7501 status metadata on live terminals.
@@ -115,13 +119,16 @@ impl Host {
     /// Supervise a command in a dedicated CLI process and return its shell
     /// exit code. The supervisor owns terminal and signal handling for the
     /// run. Use inherited stdio. Live terminal streams are piped for redraws.
-    pub fn run(self, mut command: Command) -> io::Result<u8> {
+    pub fn run(self, command: Command) -> io::Result<u8> {
+        self.run_inner(command, false)
+    }
+
+    fn run_inner(self, mut command: Command, pty: bool) -> io::Result<u8> {
         let Self {
             label,
             format,
             events,
             history,
-            pty,
             rex,
         } = self;
         if label.trim().is_empty() {
@@ -699,7 +706,7 @@ impl SignalMonitor {
                         control.cancel = Some((sig, Instant::now() + grace));
                         Some(sig)
                     } else {
-                        stop.then_some(if target == Target::PtySession {
+                        stop.then_some(if target != Target::Command {
                             libc::SIGTSTP
                         } else {
                             libc::SIGSTOP
@@ -743,9 +750,8 @@ fn execute(
     mut log: Option<File>,
     rex: bool,
     recorder: Option<Recorder>,
-    pty_target: Option<Target>,
+    pty: bool,
 ) -> io::Result<u8> {
-    let pty = pty_target.is_some();
     if let Some(r) = &recorder {
         command.env("CLX_RUN_ID", r.id());
     }
@@ -824,7 +830,11 @@ fn execute(
         let monitor = SignalMonitor::start(
             child.id() as _,
             signals,
-            pty_target.unwrap_or(Target::Command),
+            if pty {
+                Target::PtySession
+            } else {
+                Target::Command
+            },
         )?;
         Ok((stdout, stderr, monitor))
     })();

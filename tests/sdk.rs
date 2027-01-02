@@ -165,3 +165,32 @@ fn check_stalled_pipe(mut command: Command) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn node_attempts_finish_after_an_unconfirmed_write_and_recovers() {
+    let mut command = Command::new("node");
+    command.args([
+        "--input-type=module",
+        "-e",
+        r#"
+        import child from 'node:child_process'
+        import { syncBuiltinESMExports } from 'node:module'
+        import { strict as assert } from 'node:assert'
+        // Exercise the fallback even on hosts with procfs.
+        Object.defineProperty(process, 'platform', {value:'darwin'})
+        const calls = []
+        child.spawnSync = (_, __, {input}) => {
+          const {event} = JSON.parse(input)
+          calls.push(event)
+          return calls.length === 1 ? {error:{code:'ETIMEDOUT'}} : {status:0}
+        }
+        syncBuiltinESMExports()
+        const {activity} = await import('./sdk/clx.mjs')
+        await activity('first', job => job.advance())
+        await new Promise(resolve => setTimeout(resolve, 550))
+        await activity('second', job => job.advance())
+        assert.deepEqual(calls, ['start','finish','start','advance','finish'])
+    "#,
+    ]);
+    check_stalled_pipe(command);
+}

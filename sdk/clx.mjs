@@ -7,9 +7,10 @@ const current = new AsyncLocalStorage()
 // O_NONBLOCK belongs to the shared open file description. On Linux
 // reopen the pipe independently, otherwise isolate the blocking write
 // in a short-lived POSIX helper with a deadline.
-let stalled = false
-function sendUnix(fd, data) {
-  if (stalled || !Number.isSafeInteger(fd) || fd < 3 || !fstatSync(fd).isFIFO()) return false
+let retryAfter = 0
+function sendUnix(fd, data, event) {
+  if (event !== 'finish' && performance.now() < retryAfter) return false
+  if (!Number.isSafeInteger(fd) || fd < 3 || !fstatSync(fd).isFIFO()) return false
   if (process.platform === 'linux') {
     let copy
     try {
@@ -24,8 +25,14 @@ function sendUnix(fd, data) {
   const result = spawnSync('/bin/sh', ['-c', `IFS= read -r line && printf '%s\\n' "$line" >&3`], {
     input: data, stdio: ['pipe', 'ignore', 'ignore', fd], timeout: 100, killSignal: 'SIGKILL',
   })
-  if (result.error) stalled = true
-  return result.status === 0
+  if (result.status === 0) return true
+  if (result.error?.code === 'ETIMEDOUT') {
+    retryAfter = performance.now() + 500
+    // The write may have landed just before the deadline. Never attach
+    // children to an unconfirmed start, but still attempt its finish.
+    if (event === 'start') return undefined
+  }
+  return false
 }
 
 function send(row) {
@@ -41,7 +48,7 @@ function send(row) {
       return writeSync(handle, data) === data.length
     }
     const fd = Number(env.CLX_PROGRESS_FD)
-    return sendUnix(fd, data)
+    return sendUnix(fd, data, row.event)
   } catch { return false }
   finally { if (handle !== undefined) { try { closeSync(handle) } catch {} } }
 }
@@ -49,7 +56,8 @@ function send(row) {
 export async function activity(label, work, { total, unit = 'items' } = {}) {
   const id = 'js.' + randomUUID()
   const parent = current.getStore() ?? process.env.CLX_PARENT_ID ?? 'root'
-  let active = send({ event: 'start', label, parent, id, total, unit: total === undefined ? undefined : unit })
+  const started = send({ event: 'start', label, parent, id, total, unit: total === undefined ? undefined : unit })
+  let active = started === true
   const emit = (event, fields = {}) => active && send({ event, id, ...fields })
   const job = {
     id, advance: (by = 1) => emit('advance', { by }),
@@ -65,7 +73,7 @@ export async function activity(label, work, { total, unit = 'items' } = {}) {
     outcome = 'success'
     return result
   } finally {
-    emit('finish', { outcome })
+    if (started !== false) send({ event: 'finish', id, outcome })
     active = false
   }
 }

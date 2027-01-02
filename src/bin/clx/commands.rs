@@ -199,19 +199,10 @@ pub fn run(args: Vec<OsString>) -> io::Result<i32> {
         .unwrap_or(&program)
         .to_string_lossy()
         .into_owned();
-    #[cfg(unix)]
-    let mut command = if pty && protocol::descriptor().is_none() {
-        let mut session = Command::new(std::env::current_exe()?);
-        session.arg("__pty-job").arg(program);
-        session
-    } else {
-        Command::new(program)
-    };
-    #[cfg(windows)]
-    let mut command = Command::new(program);
-    command.args(args);
     #[cfg(windows)]
     {
+        let mut command = Command::new(program);
+        command.args(args);
         if pty || history {
             return Err(invalid(
                 "use --format jsonl --events FILE on Windows without --pty or --history",
@@ -225,13 +216,17 @@ pub fn run(args: Vec<OsString>) -> io::Result<i32> {
             .format(format)
             .rex(rex)
             .history(history);
-        if pty {
-            host = host.pty_session();
-        }
         if let Some(path) = events {
             host = host.events(path);
         }
-        host.run(command).map(i32::from)
+        if pty {
+            host.run_pty(std::env::current_exe()?, program, args)
+                .map(i32::from)
+        } else {
+            let mut command = Command::new(program);
+            command.args(args);
+            host.run(command).map(i32::from)
+        }
     }
 }
 
