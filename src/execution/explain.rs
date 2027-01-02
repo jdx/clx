@@ -1,8 +1,9 @@
 //! Explain where a run's wall time went. Nesting alone does not establish causality.
 //!
 //! Everything here takes `clx.run.v1` snapshots, so a host can explain the run it
-//! is displaying with [`Session::snapshot`](super::protocol::Session::snapshot),
-//! without a recording. Pass an earlier run to also report what changed.
+//! is displaying, without a recording. Pass [`finish`](super::snapshot::finish) the
+//! last [`Session::snapshot`](super::protocol::Session::snapshot) and the exit code,
+//! then explain it. Pass an earlier run to also report what changed.
 use super::snapshot::{
     action, capacity_wait, elapsed_ms, entries, path_components, paths, text as plain,
 };
@@ -383,6 +384,28 @@ mod tests {
         assert!(comparable_runs(&run, &old));
         old["activities"][0]["label"] = json!("test");
         assert!(!comparable_runs(&run, &old));
+    }
+    #[test]
+    fn a_finished_live_snapshot_says_how_the_run_ended() {
+        use super::super::{protocol::Session, snapshot::finish};
+        let mut session = Session::new("run".into());
+        session.feed(
+            0,
+            b"{\"event\":\"start\",\"id\":\"a\",\"label\":\"Optional\"}\n\
+              {\"event\":\"finish\",\"id\":\"a\",\"outcome\":\"failure\"}\n",
+            |_| {},
+        );
+        let mut ok = session.snapshot(1);
+        assert_eq!(ok["activities"][0]["state"], "failed");
+        assert!(!comparable_runs(&ok, &ok), "still live");
+        finish(&mut ok, 0);
+        assert!(comparable_runs(&ok, &ok));
+        assert_eq!(explain(&ok, None)["action"], Value::Null);
+
+        let mut failed = Session::new("run".into()).snapshot(1);
+        finish(&mut failed, 2);
+        assert!(!comparable_runs(&ok, &failed));
+        assert!(explain(&failed, None)["action"].is_string());
     }
     #[test]
     fn lines_show_the_change_from_the_baseline() {

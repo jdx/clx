@@ -20,6 +20,15 @@ pub fn parse(bytes: &[u8]) -> io::Result<Value> {
     Ok(data)
 }
 
+/// Mark a live snapshot as the last one of a run that ended with `exit_code`.
+/// A live snapshot doesn't say how the run ended, so call this before
+/// explaining it or keeping it as a baseline.
+pub fn finish(data: &mut Value, exit_code: i32) {
+    data["exit_code"] = exit_code.into();
+    data["requires_human"] = false.into();
+    data["run"]["state"] = if exit_code == 0 { "done" } else { "failed" }.into();
+}
+
 /// Read the last complete snapshot of a `--format jsonl` file or recording.
 /// Waits up to a second for a writer that has not finished its first one.
 pub fn latest(path: &Path) -> io::Result<Value> {

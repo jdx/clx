@@ -175,8 +175,7 @@ impl Recorder {
         data["run_id"] = self.id.as_str().into();
         data["exit_code"] = exit.into();
         if let Some(code) = exit {
-            data["requires_human"] = false.into();
-            data["run"]["state"] = if code == 0 { "done" } else { "failed" }.into();
+            super::snapshot::finish(&mut data, code);
         }
         scrub(&mut data, redact);
         let mut bytes = serde_json::to_vec(&data)?;
