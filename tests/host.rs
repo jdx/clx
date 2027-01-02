@@ -682,3 +682,19 @@ fn successful_run_keeps_optional_failures_without_retry_advice() {
     assert_eq!(data["activities"][0]["path"], "optional check");
     assert!(data["action"].is_null());
 }
+
+#[test]
+fn ci_lines_have_a_bar_only_while_the_total_is_known() {
+    use clx::execution::{protocol::Session, render};
+    let mut session = Session::new("run".into());
+    let mut feed = |line: &str| {
+        session.feed(1, format!("{line}\n").as_bytes(), |_| {});
+        render::ci(&session.run, 1)
+    };
+    let line = feed(r#"{"event":"start","id":"a","label":"build","total":4}"#);
+    assert!(line.contains("░░░░░░░░░░░░░░░   0%"), "{line}");
+    let line = feed(r#"{"event":"progress","id":"a","done":2,"total":4}"#);
+    assert!(line.contains("███████░░░░░░░░  50%"), "{line}");
+    let line = feed(r#"{"event":"finish","id":"a","outcome":"success"}"#);
+    assert!(!line.contains('%') && !line.contains('░'), "{line}");
+}

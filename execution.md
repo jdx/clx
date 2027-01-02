@@ -278,9 +278,46 @@ clx run --format jsonl --events snapshots.jsonl -- ./examples/ci.sh
 Agent detection takes precedence over a PTY. The CI and agent modes write
 plain milestones to stderr. Agent mode samples changed progress every 30
 seconds, CI every five. Both report changes of focus and the final result.
-JSONL mode writes live snapshots to a new file, including the exit code
+CI lines also show a bar while the run reports a total. GitHub's log viewer can't
+redraw a line, so each sample is a new one. JSONL mode writes live snapshots to a new file, including the exit code
 on the final line. The command retains stdout and stderr. Without
 `--format jsonl`, `--events` saves accepted worker records instead.
+
+### Job summaries on GitHub Actions
+
+Set `CLX_SUMMARY=1` and the outermost `clx run` adds a section to the job's summary page
+when it ends. It shows the result and duration, the step that failed, cache hits, the
+critical path and the slowest steps. Nested hosts don't add their own.
+
+To also see what got slower, keep a few earlier runs in a directory named by
+`CLX_SUMMARY_HISTORY`. Save it from `main` only, so that a pull request is compared with
+`main` and can't change what others are compared with.
+
+```yaml
+env:
+  CLX_SUMMARY: 1
+  CLX_SUMMARY_HISTORY: ${{ github.workspace }}/.clx-summary
+steps:
+  - uses: actions/checkout@v6
+  - uses: actions/cache/restore@v5
+    with:
+      path: .clx-summary
+      key: clx-summary-${{ github.job }}-${{ github.run_id }}
+      restore-keys: clx-summary-${{ github.job }}-
+  - run: clx run -- ./ci.sh
+  - if: github.ref == 'refs/heads/main'
+    uses: actions/cache/save@v5
+    with:
+      path: .clx-summary
+      key: clx-summary-${{ github.job }}-${{ github.run_id }}
+```
+
+The comparison uses the median of up to 10 successful runs with the same label and
+top-level steps, and needs at least three. It lists the steps that worked over
+10 seconds and 25% longer, not counting waits. Without enough history that part is left out. The directory holds the same public
+labels, details, counts and timings as a recording, for the last 200 runs.
+
+A Rust host passes its finished snapshot to `clx::execution::ci_summary::write`.
 
 ## Replay a simulation
 

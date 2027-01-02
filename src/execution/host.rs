@@ -383,6 +383,7 @@ impl Display {
                 self.draw(session, format, t, true);
             }
         }
+        super::ci_summary::write_session(session, t, exit.into());
     }
 
     fn draw(&mut self, session: &Session, format: Format, t: u32, finished: bool) {
@@ -440,7 +441,15 @@ impl Display {
             || (t - self.tick >= if format == Format::Agent { 30 } else { 5 }
                 && self.printed != run.sequence)
         {
-            let _ = writeln!(io::stderr(), "{}", render::plain(run, t));
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                if format == Format::Ci {
+                    render::ci(run, t)
+                } else {
+                    render::plain(run, t)
+                }
+            );
             if let Some(line) = extra {
                 let _ = writeln!(io::stderr(), "{line}");
             }
