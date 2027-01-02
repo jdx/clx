@@ -115,8 +115,8 @@ directory. `working` names the steps in progress. The `state` is one of these:
 `quiet_ms` is the time since the last change. Runs that aren't recorded don't show up,
 so set `CLX_HISTORY=1` for the ones you want to follow.
 
-`clx failure` prints the steps that failed, leaving out the tasks that only failed
-because of a step inside them. If the tool reported where it keeps the output, the end
+`clx failure` prints the steps that failed. The failed tasks around them follow with only
+their message and log path, since a task can also fail for another reason after a step did. If the tool reported where it keeps the output, the end
 of that log follows. The output is read from the tool's own file and isn't copied into
 the recording. When the log changed after the step ended, such as in a later run, or the
 file is gone, `clx failure` says so instead. It doesn't open logs named by a recording that was copied here from

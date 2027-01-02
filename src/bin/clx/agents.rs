@@ -1,6 +1,6 @@
 //! What is running on this machine, and why a run failed. Logs are only read, never
 //! followed from a file that did not come from a recording here.
-use super::runs::{latest, recording, show, summary};
+use super::runs::{failed, latest, recording, show, summary};
 use clx::execution::snapshot::{entries, failures, paths, read_latest, text};
 use clx::progress::pipe::log_stamp;
 use serde_json::{Value, json};
@@ -131,12 +131,20 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
             })
         })
         .collect();
+    // A task can carry on after a step failed, and then fail for a reason of its own.
+    let listed: HashSet<_> = all.iter().filter_map(|a| a["id"].as_u64()).collect();
+    let around: Vec<_> = entries(&data)
+        .filter(|a| failed(a))
+        .filter_map(|a| Some((a, a["id"].as_u64().filter(|id| !listed.contains(id))?)))
+        .take(MAX_FAILURES)
+        .map(|(a, id)| json!({"id": id, "path": names.get(&id), "detail": a["detail"], "log": a["log"]}))
+        .collect();
     if json {
         println!(
             "{}",
             json!({
                 "run_id": data["run_id"], "cwd": data["cwd"], "exit_code": data["exit_code"],
-                "failures": failures, "omitted": all.len() - failures.len(),
+                "failures": failures, "around": around, "omitted": all.len() - failures.len(),
             })
         );
         return Ok(());
@@ -159,6 +167,17 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
     }
     if all.len() > failures.len() {
         println!("{} more failures", all.len() - failures.len());
+    }
+    for a in &around {
+        let (detail, log) = (text(&a["detail"]), text(&a["log"]));
+        let mut line = format!("  inside {}", text(&a["path"]));
+        for part in [detail, log] {
+            if !part.is_empty() {
+                line.push_str("  ");
+                line.push_str(&part);
+            }
+        }
+        println!("{line}");
     }
     Ok(())
 }

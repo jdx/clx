@@ -468,6 +468,15 @@ fn a_failure_comes_with_the_end_of_its_log() {
     let failures = out["failures"].as_array().unwrap();
     assert_eq!(failures.len(), 1, "the step, not the task around it: {out}");
     assert_eq!(failures[0]["path"], "test → unit");
+    // The task is still named, since it can have failed for another reason.
+    assert_eq!(out["around"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["around"][0]["path"], "test");
+    assert!(
+        out["around"][0]["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("my log")
+    );
     assert_eq!(failures[0]["detail"], "1 failed");
     assert_eq!(
         failures[0]["output"],
