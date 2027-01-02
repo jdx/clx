@@ -633,6 +633,13 @@ struct SignalState {
     finished: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Command,
+    PtySession,
+    PtyJob,
+}
+
 struct SignalMonitor {
     state: Arc<Mutex<SignalState>>,
     // The join handle retains the signal registrations until display and
@@ -644,8 +651,9 @@ impl SignalMonitor {
     fn start(
         pid: libc::pid_t,
         mut signals: signal_hook::iterator::Signals,
-        grace: Duration,
+        target: Target,
     ) -> io::Result<Self> {
+        let grace = Duration::from_secs(if target == Target::PtyJob { 1 } else { 2 });
         let state = Arc::new(Mutex::new(SignalState::default()));
         let shared = state.clone();
         let worker = std::thread::Builder::new()
@@ -666,9 +674,17 @@ impl SignalMonitor {
                         }
                     }
                     let next = if let Some((_, deadline)) = control.cancel {
-                        if cancel.is_some() || Instant::now() >= deadline || exited(pid) {
+                        if Instant::now() >= deadline
+                            || exited(pid)
+                            || (cancel.is_some() && target != Target::PtySession)
+                        {
                             control.forced = true;
                             Some(libc::SIGKILL)
+                        } else if target == Target::PtySession {
+                            // The session leader must be running to forward
+                            // cancellation and reap its separate job group.
+                            // A concurrent Ctrl-Z may have just stopped it.
+                            Some(cancel.unwrap_or(libc::SIGCONT))
                         } else {
                             None
                         }
@@ -793,7 +809,15 @@ fn execute(
         foreground.enable_writes()?;
         let stdout = child.stdout.take().map(reader).transpose()?;
         let stderr = child.stderr.take().map(reader).transpose()?;
-        let monitor = SignalMonitor::start(child.id() as _, signals, Duration::from_secs(2))?;
+        let monitor = SignalMonitor::start(
+            child.id() as _,
+            signals,
+            if pty {
+                Target::PtySession
+            } else {
+                Target::Command
+            },
+        )?;
         Ok((stdout, stderr, monitor))
     })();
     let (mut stdout, mut stderr, monitor) = match setup {

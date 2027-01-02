@@ -5,7 +5,8 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::windows::io::FromRawHandle,
-    process::Command,
+    process::{Child, Command},
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Mailslots::CreateMailslotW};
@@ -14,15 +15,54 @@ use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetCon
 
 // Windows delivers these to both console processes. Let the child decide
 // how to exit while the host remains alive to write the final record.
+static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 unsafe extern "system" fn handle_signal(event: u32) -> i32 {
-    i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
+    if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+        INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        1
+    } else {
+        0
+    }
 }
 
-struct ConsoleGuard;
+struct ConsoleGuard {
+    initial: u32,
+    deadline: Option<Instant>,
+}
 impl ConsoleGuard {
     fn install() -> Option<Self> {
+        let initial = INTERRUPTS.load(Ordering::Relaxed);
         // SAFETY: the callback is static, uses no shared state and never unwinds.
-        (unsafe { SetConsoleCtrlHandler(Some(handle_signal), 1) } != 0).then(|| Self)
+        (unsafe { SetConsoleCtrlHandler(Some(handle_signal), 1) } != 0).then(|| Self {
+            initial,
+            deadline: None,
+        })
+    }
+
+    fn force(&mut self, count: u32, now: Instant) -> bool {
+        match count.wrapping_sub(self.initial) {
+            0 => false,
+            1 => {
+                now >= *self
+                    .deadline
+                    .get_or_insert_with(|| now + Duration::from_secs(2))
+            }
+            _ => true,
+        }
+    }
+
+    fn poll(guard: &mut Option<Self>, child: &mut Child) -> io::Result<Option<i32>> {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(exit(status)));
+        }
+        if let Some(guard) = guard
+            && guard.force(INTERRUPTS.load(Ordering::Relaxed), Instant::now())
+        {
+            child.kill()?;
+            child.wait()?;
+            return Ok(Some(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT));
+        }
+        Ok(None)
     }
 }
 impl Drop for ConsoleGuard {
@@ -44,7 +84,7 @@ pub fn run(
     if format == Format::Jsonl && events.is_none() {
         return Err(io::Error::other("live jsonl requires --events FILE"));
     }
-    let _console = ConsoleGuard::install();
+    let mut console = ConsoleGuard::install();
     if clx_protocol::slot().is_some() {
         if events.is_some() {
             return Err(io::Error::other(
@@ -58,8 +98,13 @@ pub fn run(
         {
             command.envs(env);
         }
-        let code = match command.status() {
-            Ok(status) => exit(status),
+        let code = match command.spawn() {
+            Ok(mut child) => loop {
+                if let Some(code) = ConsoleGuard::poll(&mut console, &mut child)? {
+                    break code;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            },
             Err(error) => launch_error(error)?,
         };
         if let Some(job) = activity {
@@ -117,7 +162,7 @@ pub fn run(
         let elapsed = start.elapsed();
         let t = elapsed.as_secs() as u32;
         let code = match child.as_mut() {
-            Some(child) => child.try_wait()?.map(exit),
+            Some(child) => ConsoleGuard::poll(&mut console, child)?,
             None => launch_code,
         };
         for _ in 0..if code.is_some() { 4096 } else { 256 } {
@@ -209,4 +254,18 @@ fn launch_error(error: io::Error) -> io::Result<i32> {
     };
     let _ = writeln!(io::stderr(), "clx: could not start command: {error}");
     Ok(code)
+}
+
+#[test]
+fn repeated_interrupt_or_expired_grace_forces_exit() {
+    let now = Instant::now();
+    let mut guard = std::mem::ManuallyDrop::new(ConsoleGuard {
+        initial: 4,
+        deadline: None,
+    });
+    assert!(!guard.force(4, now));
+    assert!(!guard.force(5, now));
+    assert!(!guard.force(5, now + Duration::from_secs(1)));
+    assert!(guard.force(5, now + Duration::from_secs(2)));
+    assert!(guard.force(6, now));
 }

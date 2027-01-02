@@ -186,7 +186,7 @@ impl Host {
         };
         // Give the inner monitor time to reap the group before the outer
         // supervisor enforces its own two-second cancellation deadline.
-        let monitor = match SignalMonitor::start(child.id() as _, signals, Duration::from_secs(1)) {
+        let monitor = match SignalMonitor::start(child.id() as _, signals, Target::PtyJob) {
             Ok(monitor) => monitor,
             Err(error) => {
                 // SAFETY: the child is unreaped and leads its own group.

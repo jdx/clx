@@ -14,6 +14,7 @@ enum Action {
     Pty,
     PtyResume,
     PtyHandler,
+    PtyCancel,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -35,7 +36,10 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     command.env_remove("CLX_PROGRESS_FD");
     if action == Action::Shell {
         command.args(["--norc", "-imc", script]);
-    } else if matches!(action, Action::Pty | Action::PtyResume | Action::PtyHandler) {
+    } else if matches!(
+        action,
+        Action::Pty | Action::PtyResume | Action::PtyHandler | Action::PtyCancel
+    ) {
         command.env("AI_AGENT", "1");
         command.args(["run", "--pty", "--", "sh", "-ec", script]);
     } else {
@@ -72,7 +76,10 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         // SAFETY: this is the unreaped host we just spawned.
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
     }
-    if matches!(action, Action::PtyResume | Action::PtyHandler) {
+    if matches!(
+        action,
+        Action::PtyResume | Action::PtyHandler | Action::PtyCancel
+    ) {
         if rx.recv_timeout(Duration::from_secs(4)).is_err() {
             let _ = child.kill();
             panic!("PTY worker did not start");
@@ -82,7 +89,10 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
             writeln!(writer, "continue").unwrap();
         }
     }
-    if matches!(action, Action::Resume | Action::PtyResume) {
+    if matches!(
+        action,
+        Action::Resume | Action::PtyResume | Action::PtyCancel
+    ) {
         let pid = child.process_id().unwrap() as i32;
         loop {
             let mut status = 0;
@@ -98,9 +108,15 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        if action == Action::PtyCancel {
+            // SAFETY: the supervisor is stopped and unreaped.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        }
         // SAFETY: the supervisor is stopped and unreaped.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-        writeln!(writer, "resumed").unwrap();
+        if action != Action::PtyCancel {
+            writeln!(writer, "resumed").unwrap();
+        }
     }
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -356,4 +372,14 @@ fn pty_respects_custom_suspend_dispositions() {
         assert_eq!(code, 0, "{out:?}");
         assert!(out.contains(expected), "{out:?}");
     }
+}
+
+#[test]
+fn cancelling_a_suspended_pty_reaches_the_command() {
+    let (code, out) = terminal(
+        "trap 'echo worker-stopped; exit 0' TERM; echo worker-ready; read -r answer",
+        Action::PtyCancel,
+    );
+    assert_eq!(code, 143, "{out:?}");
+    assert!(out.contains("worker-stopped"), "{out:?}");
 }
