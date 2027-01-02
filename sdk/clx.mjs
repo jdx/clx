@@ -1,23 +1,31 @@
 // Public status only. Nesting follows async execution, even under Promise.all.
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { closeSync, fstatSync, openSync, writeSync, constants } from 'node:fs'
-import { Socket } from 'node:net'
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 const current = new AsyncLocalStorage()
-// Opening the pipe through libuv puts the descriptor in nonblocking
-// mode. Send one record per syscall. Never queue or coalesce writes,
-// and drop this sample if the pipe is full.
-let pipe, pipeFd
+// O_NONBLOCK belongs to the shared open file description. On Linux
+// reopen the pipe independently, otherwise isolate the blocking write
+// in a short-lived POSIX helper with a deadline.
+let stalled = false
 function sendUnix(fd, data) {
-  if (!Number.isSafeInteger(fd) || fd < 3) return false
-  if (!pipe) {
-    if (!fstatSync(fd).isFIFO()) return false
-    pipe = new Socket({ fd, readable: false, writable: true })
-    pipe.on('error', () => {})
-    pipe.unref()
-    pipeFd = fd
+  if (stalled || !Number.isSafeInteger(fd) || fd < 3 || !fstatSync(fd).isFIFO()) return false
+  if (process.platform === 'linux') {
+    let copy
+    try {
+      copy = openSync('/proc/self/fd/' + fd, constants.O_WRONLY | constants.O_NONBLOCK)
+    } catch {} // procfs may be unavailable
+    if (copy !== undefined) {
+      try { return writeSync(copy, data) === data.length }
+      finally { closeSync(copy) }
+    }
   }
-  return fd === pipeFd && !pipe.destroyed && writeSync(fd, data) === data.length
+  // Never interpolate data into a script or put it on the command line.
+  const result = spawnSync('/bin/sh', ['-c', `IFS= read -r line && printf '%s\\n' "$line" >&3`], {
+    input: data, stdio: ['pipe', 'ignore', 'ignore', fd], timeout: 100, killSignal: 'SIGKILL',
+  })
+  if (result.error) stalled = true
+  return result.status === 0
 }
 
 function send(row) {

@@ -15,6 +15,7 @@ enum Action {
     PtyResume,
     PtyHandler,
     PtyCancel,
+    PtySignal,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -38,7 +39,11 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         command.args(["--norc", "-imc", script]);
     } else if matches!(
         action,
-        Action::Pty | Action::PtyResume | Action::PtyHandler | Action::PtyCancel
+        Action::Pty
+            | Action::PtyResume
+            | Action::PtyHandler
+            | Action::PtyCancel
+            | Action::PtySignal
     ) {
         command.env("AI_AGENT", "1");
         command.args(["run", "--pty", "--", "sh", "-ec", script]);
@@ -78,20 +83,26 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     }
     if matches!(
         action,
-        Action::PtyResume | Action::PtyHandler | Action::PtyCancel
+        Action::PtyResume | Action::PtyHandler | Action::PtyCancel | Action::PtySignal
     ) {
         if rx.recv_timeout(Duration::from_secs(4)).is_err() {
             let _ = child.kill();
             panic!("PTY worker did not start");
         }
-        writer.write_all(&[26]).unwrap();
+        if action == Action::PtySignal {
+            let pid = child.process_id().unwrap() as i32;
+            // SAFETY: this is our unreaped outer supervisor.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTSTP) }, 0);
+        } else {
+            writer.write_all(&[26]).unwrap();
+        }
         if action == Action::PtyHandler {
             writeln!(writer, "continue").unwrap();
         }
     }
     if matches!(
         action,
-        Action::Resume | Action::PtyResume | Action::PtyCancel
+        Action::Resume | Action::PtyResume | Action::PtyCancel | Action::PtySignal
     ) {
         let pid = child.process_id().unwrap() as i32;
         loop {
@@ -382,4 +393,14 @@ fn cancelling_a_suspended_pty_reaches_the_command() {
     );
     assert_eq!(code, 143, "{out:?}");
     assert!(out.contains("worker-stopped"), "{out:?}");
+}
+
+#[test]
+fn external_suspend_reaches_the_foreground_pty_job() {
+    let (code, out) = terminal(
+        "trap 'echo worker-continued' CONT; echo worker-ready; read -r answer || true",
+        Action::PtySignal,
+    );
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.contains("worker-continued"), "{out:?}");
 }

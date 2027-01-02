@@ -6,7 +6,7 @@ use job::Job;
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::windows::io::FromRawHandle,
+    os::windows::io::{AsRawHandle, FromRawHandle},
     process::Command,
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
@@ -68,6 +68,26 @@ impl Drop for ConsoleGuard {
         unsafe {
             SetConsoleCtrlHandler(Some(handle_signal), 0);
         }
+    }
+}
+
+fn queued_messages(pipe: &File) -> io::Result<u32> {
+    let mut count = 0;
+    // SAFETY: the mailslot is open, count is writable and all other
+    // optional outputs are null.
+    let ok = unsafe {
+        windows_sys::Win32::System::Mailslots::GetMailslotInfo(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(count)
     }
 }
 
@@ -162,7 +182,14 @@ pub fn run(
             Some(child) => ConsoleGuard::poll(&mut console, child)?,
             None => launch_code,
         };
-        for _ in 0..if code.is_some() { 4096 } else { 256 } {
+        // Drain the entire backlog present at exit, without following
+        // background writers indefinitely.
+        let limit = if code.is_some() {
+            queued_messages(&pipe)?
+        } else {
+            256
+        };
+        for _ in 0..limit {
             let Ok(n) = pipe.read(&mut buffer) else { break };
             if n == 0 {
                 break;
@@ -265,4 +292,25 @@ fn repeated_interrupt_or_expired_grace_forces_exit() {
     assert!(!guard.force(5, now + Duration::from_secs(1)));
     assert!(guard.force(5, now + Duration::from_secs(2)));
     assert!(guard.force(6, now));
+}
+
+#[test]
+fn final_mailslot_budget_includes_late_finish() {
+    let path = format!(r"\\.\mailslot\clx-test-{}", std::process::id());
+    let name: Vec<_> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: name is terminated, security attributes are optional.
+    let handle = unsafe { CreateMailslotW(name.as_ptr(), 512, 0, std::ptr::null()) };
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+    // SAFETY: the new handle has a single owner.
+    let mut pipe = unsafe { File::from_raw_handle(handle) };
+    let mut writer = File::options().write(true).open(path).unwrap();
+    for _ in 0..4096 {
+        writer.write_all(b"sample\n").unwrap();
+    }
+    writer.write_all(b"finish\n").unwrap();
+    let mut line = [0; 512];
+    for _ in 0..queued_messages(&pipe).unwrap() {
+        assert_eq!(pipe.read(&mut line).unwrap(), 7);
+    }
+    assert_eq!(&line[..7], b"finish\n");
 }

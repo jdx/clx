@@ -35,3 +35,9 @@ host it runs the command directly. Use `job.blocked("auth")` and
 `job.resume()` only when the application itself handles the prompt.
 When spawning from Node on Unix, explicitly pass the progress descriptor in
 the child process's `stdio`. A child whose descriptor was closed cannot report.
+
+Send milestones instead of an event for each iteration of a tight loop.
+Node on Linux opens a separate nonblocking writer through procfs when
+available. On other Unix hosts, it uses a short-lived POSIX shell for
+each write with a 100 ms timeout. This keeps a stalled display from
+blocking the command indefinitely or changing a sibling’s pipe settings.

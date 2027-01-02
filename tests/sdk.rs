@@ -148,6 +148,13 @@ fn check_stalled_pipe(mut command: Command) {
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert!(status.success(), "{status}");
+            // SAFETY: the original writer is still open.
+            let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
+            assert_eq!(
+                flags & nix::libc::O_NONBLOCK,
+                0,
+                "shared writer flags changed"
+            );
             break;
         }
         if start.elapsed() > Duration::from_secs(5) {

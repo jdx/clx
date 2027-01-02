@@ -222,10 +222,12 @@ pub fn run(args: Vec<OsString>) -> io::Result<i32> {
     #[cfg(unix)]
     {
         let mut host = clx::execution::Host::new(label)
-            .pty(pty)
             .format(format)
             .rex(rex)
             .history(history);
+        if pty {
+            host = host.pty_session();
+        }
         if let Some(path) = events {
             host = host.events(path);
         }

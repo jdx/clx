@@ -55,7 +55,7 @@ pub struct Host {
     format: Format,
     events: Option<PathBuf>,
     history: bool,
-    pty: bool,
+    pty: Option<Target>,
     rex: bool,
 }
 
@@ -69,7 +69,7 @@ impl Host {
             events: None,
             history: recording::enabled(),
             rex: false,
-            pty: false,
+            pty: None,
         }
     }
 
@@ -95,7 +95,14 @@ impl Host {
     /// Give an interactive child a controlling terminal. The outer host
     /// forwards input, output and window size. Requires all three TTYs.
     pub fn pty(mut self, enabled: bool) -> Self {
-        self.pty = enabled;
+        self.pty = enabled.then_some(Target::Command);
+        self
+    }
+
+    /// The CLI session leader forwards signals to a separate job group.
+    #[doc(hidden)]
+    pub fn pty_session(mut self) -> Self {
+        self.pty = Some(Target::PtySession);
         self
     }
 
@@ -633,7 +640,7 @@ struct SignalState {
     finished: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Target {
     Command,
     PtySession,
@@ -692,7 +699,11 @@ impl SignalMonitor {
                         control.cancel = Some((sig, Instant::now() + grace));
                         Some(sig)
                     } else {
-                        stop.then_some(libc::SIGSTOP)
+                        stop.then_some(if target == Target::PtySession {
+                            libc::SIGTSTP
+                        } else {
+                            libc::SIGSTOP
+                        })
                     };
                     if let Some(sig) = next {
                         // SAFETY: poll holds this same lock while reaping the group leader.
@@ -732,8 +743,9 @@ fn execute(
     mut log: Option<File>,
     rex: bool,
     recorder: Option<Recorder>,
-    pty: bool,
+    pty_target: Option<Target>,
 ) -> io::Result<u8> {
+    let pty = pty_target.is_some();
     if let Some(r) = &recorder {
         command.env("CLX_RUN_ID", r.id());
     }
@@ -812,11 +824,7 @@ fn execute(
         let monitor = SignalMonitor::start(
             child.id() as _,
             signals,
-            if pty {
-                Target::PtySession
-            } else {
-                Target::Command
-            },
+            pty_target.unwrap_or(Target::Command),
         )?;
         Ok((stdout, stderr, monitor))
     })();
