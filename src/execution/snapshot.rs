@@ -203,6 +203,22 @@ pub fn action(data: &Value) -> Option<&'static str> {
     }
 }
 
+/// Tells a log from one that was written later to the same path.
+#[doc(hidden)]
+pub fn log_stamp(meta: &std::fs::Metadata) -> String {
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_nanos();
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(windows)]
+    let file = 0;
+    format!("{file}-{}-{at}", meta.len())
+}
+
 #[doc(hidden)]
 pub fn capacity_wait(a: &Value) -> bool {
     a["state"] == "running" && a["metrics"]["capacity_wait"] == 1

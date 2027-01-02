@@ -1,14 +1,14 @@
 //! What is running on this machine, and why a run failed. Logs are only read, never
 //! followed from a file that did not come from a recording here.
-use super::runs::{latest, recording, show, summary};
-use clx::execution::snapshot::{entries, paths, read_latest, text};
+use super::runs::{failed, latest, recording, show, summary};
+use clx::execution::snapshot::{entries, log_stamp, paths, read_latest, text};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 const QUIET_MS: u64 = 30_000;
@@ -68,7 +68,7 @@ fn live(data: &Value, age: Duration) -> Value {
     let quiet = data["report"]["quiet_ms"].as_u64().unwrap_or(0) + age.as_millis() as u64;
     row["elapsed_s"] = (data["elapsed_s"].as_u64().unwrap_or(0) + age.as_secs()).into();
     let parents: HashSet<_> = entries(data)
-        .filter(|a| a["state"] != "done")
+        .filter(|a| a["state"] != "done" && a["state"] != "failed")
         .filter_map(|a| a["parent"].as_u64())
         .collect();
     let names = paths(data);
@@ -99,7 +99,6 @@ fn live(data: &Value, age: Duration) -> Value {
 /// each with the end of its log.
 pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
     let data = latest(path)?;
-    let ended = std::fs::metadata(path)?.modified()?;
     let by_id: HashMap<_, _> = entries(&data)
         .filter_map(|a| Some((a["id"].as_u64()?, a)))
         .collect();
@@ -116,11 +115,12 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
         .iter()
         .take(MAX_FAILURES)
         .map(|a| {
-            let log = log_of(a, &by_id);
-            let (output, note) = match log {
+            let found = log_of(a, &by_id);
+            let log = found.map(|(_, log)| log);
+            let (output, note) = match found {
                 None => (None, None),
-                Some(_) if !own => (None, Some("the recording is not from this machine")),
-                Some(log) => match tail(Path::new(log), lines, ended) {
+                Some(_) if !own => (None, Some("only logs of runs in the history here are read")),
+                Some((of, log)) => match tail(Path::new(log), lines, of["log_stamp"].as_str()) {
                     Ok(output) => (Some(output), None),
                     Err(note) => (None, Some(note)),
                 },
@@ -152,7 +152,8 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
         for line in f["output"].as_array().into_iter().flatten() {
             println!("  {}", line.as_str().unwrap_or_default());
         }
-        if let Some(log) = f["log"].as_str() {
+        if f["log"].is_string() {
+            let log = text(&f["log"]);
             let note = f["note"].as_str().map(|n| format!("  ({n})"));
             println!("  log {log}{}", note.unwrap_or_default());
         }
@@ -163,16 +164,12 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn failed(a: &Value) -> bool {
-    a["state"] == "failed" && a["result"] != "cancelled"
-}
-
 /// The log of an activity, or of the closest one around it that has one.
-fn log_of<'a>(a: &'a Value, by_id: &HashMap<u64, &'a Value>) -> Option<&'a str> {
+fn log_of<'a>(a: &'a Value, by_id: &HashMap<u64, &'a Value>) -> Option<(&'a Value, &'a str)> {
     let mut current = a;
     for _ in 0..16 {
         if let Some(log) = current["log"].as_str() {
-            return Some(log);
+            return Some((current, log));
         }
         current = by_id.get(&current["parent"].as_u64()?)?;
     }
@@ -180,30 +177,28 @@ fn log_of<'a>(a: &'a Value, by_id: &HashMap<u64, &'a Value>) -> Option<&'a str> 
 }
 
 /// The last lines of a log. Tools keep one log per task or hook, so a later run can have
-/// replaced it: then it does not say why this run failed.
-fn tail(log: &Path, lines: usize, ended: SystemTime) -> Result<Vec<String>, &'static str> {
+/// replaced it: then it does not say why this run failed. `stamp` is from when the step ended.
+fn tail(log: &Path, lines: usize, stamp: Option<&str>) -> Result<Vec<String>, &'static str> {
     let gone = "the log is gone";
     if !std::fs::metadata(log).map_err(|_| gone)?.is_file() {
         return Err("the log is not a file");
     }
     let mut file = File::open(log).map_err(|_| gone)?;
     let meta = file.metadata().map_err(|_| gone)?;
-    if meta
-        .modified()
-        .is_ok_and(|at| at > ended + Duration::from_secs(2))
-    {
-        return Err("a later run replaced the log");
+    if stamp != Some(log_stamp(&meta).as_str()) {
+        return Err("the log changed after the step ended");
     }
-    let start = meta.len().saturating_sub(TAIL);
+    // From one byte earlier, to see whether a line starts right there.
+    let start = meta.len().saturating_sub(TAIL + 1);
     let mut bytes = vec![];
     file.seek(SeekFrom::Start(start))
-        .and_then(|_| file.take(TAIL).read_to_end(&mut bytes))
+        .and_then(|_| file.take(TAIL + 1).read_to_end(&mut bytes))
         .map_err(|_| "the log can't be read")?;
     let content = String::from_utf8_lossy(&bytes);
     let content = console::strip_ansi_codes(&content);
     let all: Vec<_> = content
         .lines()
-        // The first line is cut off when this starts in the middle.
+        // The first line is what remains of one that began earlier.
         .skip(usize::from(start > 0))
         // A redrawn line ends up as what was written last.
         .map(|line| {
@@ -229,11 +224,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         std::fs::write(&log, "one\n\x1b[31mtwo\x1b[0m\n10%\r20%\nlast\x07\n\n").unwrap();
-        let now = SystemTime::now();
-        assert_eq!(tail(&log, 3, now).unwrap(), ["two", "20%", "last"]);
-        let before = now - Duration::from_secs(60);
-        assert!(tail(&log, 3, before).is_err());
-        assert!(tail(dir.path(), 3, now).is_err());
+        let stamp = log_stamp(&std::fs::metadata(&log).unwrap());
+        let stamp = Some(stamp.as_str());
+        assert_eq!(tail(&log, 3, stamp).unwrap(), ["two", "20%", "last"]);
+        assert!(tail(&log, 3, None).is_err());
+        assert!(tail(dir.path(), 3, stamp).is_err());
+        for first in ["x\n", "xx\n"] {
+            let rest = "y".repeat(TAIL as usize - 1) + "\n";
+            std::fs::write(&log, format!("{first}{rest}")).unwrap();
+            let stamp = log_stamp(&std::fs::metadata(&log).unwrap());
+            let lines = tail(&log, 3, Some(&stamp)).unwrap();
+            assert_eq!(lines.len(), 1, "whole lines only, and all that fit");
+        }
+        std::fs::write(&log, "another run\n").unwrap();
+        assert!(tail(&log, 3, stamp).is_err());
     }
 
     #[test]
@@ -257,6 +261,16 @@ mod tests {
             {"id": 3, "label": "lint", "state": "running"}]}),
             Duration::from_secs(4),
         );
+        // A failed step does not hide the task that carries on after it, and a
+        // cancelled one is no failure.
+        let after = live(
+            &json!({"focus_id": 3, "activities": [
+            {"id": 2, "label": "deploy", "state": "running"},
+            {"id": 3, "parent": 2, "label": "try", "state": "failed", "result": "cancelled"}]}),
+            Duration::ZERO,
+        );
+        assert_eq!(after["state"], "running");
+        assert_eq!(after["working"], json!(["deploy"]));
         assert_eq!(both["elapsed_s"], 4);
         assert_eq!(both["quiet_ms"], 4_000);
         assert_eq!(both["state"], "running");

@@ -82,10 +82,14 @@ fn list(all: bool, json: bool) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn failed(a: &Value) -> bool {
+    a["state"] == "failed" && a["result"] != "cancelled"
+}
+
 pub(super) fn summary(data: &Value) -> Value {
     let focus = entries(data)
         .find(|a| a["state"] == "blocked")
-        .or_else(|| entries(data).find(|a| a["state"] == "failed"))
+        .or_else(|| entries(data).find(|a| failed(a)))
         .or_else(|| entries(data).find(|a| capacity_wait(a) || a["state"] == "waiting"))
         .or_else(|| entries(data).find(|a| a["id"] == data["focus_id"]))
         .unwrap_or(&data["run"]);
@@ -93,7 +97,7 @@ pub(super) fn summary(data: &Value) -> Value {
         "finished"
     } else if data["requires_human"] == true {
         "blocked"
-    } else if focus["state"] == "failed" {
+    } else if failed(focus) {
         "failed"
     } else if data["report"]["stall_count"].as_u64().unwrap_or(0) > 0 {
         "stalled"

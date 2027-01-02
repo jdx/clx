@@ -9,7 +9,7 @@ const RECENT: usize = 12;
 #[derive(Default)]
 struct Timing {
     key: String,
-    log: Option<String>,
+    log: Option<(String, Option<String>)>,
     waited_on: Vec<u32>,
     wait_since: Option<u64>,
     wait_ms: u64,
@@ -115,7 +115,10 @@ impl History {
     }
 
     pub fn set_log(&mut self, id: u32, log: String) {
-        self.timing.get_mut(&id).unwrap().log = Some(log);
+        let stamp = std::fs::metadata(&log)
+            .ok()
+            .map(|meta| super::snapshot::log_stamp(&meta));
+        self.timing.get_mut(&id).unwrap().log = Some((log, stamp));
     }
 
     pub fn annotate(&self, item: &mut Value, t: u32) {
@@ -128,8 +131,9 @@ impl History {
             t
         };
         item["key"] = m.key.as_str().into();
-        if let Some(log) = &m.log {
+        if let Some((log, stamp)) = &m.log {
             item["log"] = log.as_str().into();
+            item["log_stamp"] = stamp.as_deref().into();
         }
         item["start_ms"] = m.start_ms.into();
         if !m.waited_on.is_empty() {

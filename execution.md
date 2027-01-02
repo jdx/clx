@@ -118,8 +118,8 @@ so set `CLX_HISTORY=1` for the ones you want to follow.
 `clx failure` prints the steps that failed, leaving out the tasks that only failed
 because of a step inside them. If the tool reported where it keeps the output, the end
 of that log follows. The output is read from the tool's own file and isn't copied into
-the recording. When a later run has replaced the log, or the file is gone, `clx failure`
-says so instead. It doesn't open logs named by a recording that was copied here from
+the recording. When the log changed after the step ended, such as in a later run, or the
+file is gone, `clx failure` says so instead. It doesn't open logs named by a recording that was copied here from
 somewhere else.
 
 In an activity, `key` is the ID its tool gave it. Numeric IDs count up within one run.

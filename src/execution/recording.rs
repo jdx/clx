@@ -96,9 +96,10 @@ pub fn is_managed(path: &Path) -> bool {
 fn recordings(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+        // One that can't be read, such as a file that was just pruned, hides no others.
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if entry.file_type()?.is_file()
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
             && path.extension().is_some_and(|s| s == "jsonl")
             && path
                 .file_stem()
@@ -123,14 +124,18 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
                 )
             }),
         Some(id) if id_valid(id) => {
-            let here = directory()?.join(format!("{id}.jsonl"));
-            if here.exists() {
-                return Ok(here);
+            let name = format!("{id}.jsonl");
+            // It can be elsewhere, even if this directory can't have a history.
+            let here = directory().map(|dir| dir.join(&name));
+            if let Ok(here) = &here
+                && here.exists()
+            {
+                return Ok(here.clone());
             }
-            Ok(list_all()?
+            list_all()?
                 .into_iter()
-                .find(|p| p.file_name() == here.file_name())
-                .unwrap_or(here))
+                .find(|p| p.file_name().is_some_and(|f| *f == *name))
+                .map_or(here, Ok)
         }
         _ => Ok(path.to_owned()),
     }
@@ -213,7 +218,8 @@ impl Recorder {
         for old in list().unwrap_or_default().into_iter().skip(RETAIN) {
             remove_finished(&old);
         }
-        prune(list_all().unwrap_or_default(), TOTAL);
+        // Leave room for this one to grow.
+        prune(list_all().unwrap_or_default(), TOTAL - CAP);
         Ok(Self {
             cwd: env::current_dir()
                 .ok()
@@ -336,6 +342,11 @@ mod tests {
         assert!(!path.with_extension("pending").exists());
         assert_eq!(fs::read(&path).unwrap(), b"first");
         drop(writer);
-        reader.try_lock().unwrap();
+        // A process that another test is starting can hold a copy for a moment.
+        let start = std::time::Instant::now();
+        while reader.try_lock().is_err() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

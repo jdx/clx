@@ -473,6 +473,9 @@ fn a_failure_comes_with_the_end_of_its_log() {
         failures[0]["output"],
         serde_json::json!(["assertion failed"])
     );
+    fs::write(home.join("my log"), "a later run\n").unwrap();
+    let later = json(home, &["failure", "--last"]);
+    assert!(later["failures"][0]["output"].is_null(), "{later}");
     // A copied recording can name any file, so its logs are not read.
     let id = out["run_id"].as_str().unwrap();
     let history = fs::read_dir(home.join("history"))
