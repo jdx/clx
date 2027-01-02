@@ -1,35 +1,33 @@
-//! Explain recorded wall time. Nesting alone does not establish causality.
-use super::*;
-use std::collections::BTreeSet;
+//! Explain where a run's wall time went. Nesting alone does not establish causality.
+//!
+//! Everything here takes `clx.run.v1` snapshots, so a host can explain the run it
+//! is displaying with [`Session::snapshot`](super::protocol::Session::snapshot),
+//! without a recording. Pass an earlier run to also report what changed.
+use super::snapshot::{
+    action, capacity_wait, elapsed_ms, entries, path_components, paths, text as plain,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn roots(d: &Value) -> Vec<String> {
     let mut names = entries(d)
         .filter(|a| a["parent"] == 1 || a["parent"].is_null())
-        .map(|a| text(&a["label"]))
+        .map(|a| plain(&a["label"]))
         .collect::<Vec<_>>();
     names.sort();
     names
 }
 
-fn baseline(path: &Path, data: &Value) -> Option<Value> {
-    let files = recording::list().ok()?;
-    let target = path.canonicalize().ok()?;
-    let index = files
-        .iter()
-        .position(|p| p == path || p.canonicalize().ok().as_ref() == Some(&target))?;
-    let signature = roots(data);
-    files
-        .iter()
-        .skip(index + 1)
-        .filter_map(|p| latest(p).ok())
-        .find(|d| {
-            d["exit_code"] == 0
-                && d["run"]["label"] == data["run"]["label"]
-                && roots(d) == signature
-        })
+/// Whether `previous` succeeded and ran the same top-level work under the same
+/// label, which makes it a fair baseline for `run`.
+pub fn comparable_runs(run: &Value, previous: &Value) -> bool {
+    previous["exit_code"] == 0
+        && previous["run"]["label"] == run["run"]["label"]
+        && roots(previous) == roots(run)
 }
 
-pub(crate) fn diagnosis(d: &Value) -> Value {
+/// Current waits, and the work that waited on something that failed.
+pub fn diagnosis(d: &Value) -> Value {
     let names = paths(d);
     let mut affected: BTreeSet<_> = entries(d)
         .filter(|a| a["state"] == "failed" && a["result"] != "cancelled")
@@ -161,7 +159,8 @@ fn comparable(d: &Value) -> BTreeMap<Vec<String>, u64> {
     totals
 }
 
-fn explain(d: &Value, prev: Option<&Value>) -> Value {
+/// Explain the finished run `d`, as the JSON that `clx explain --json` prints.
+pub fn explain(d: &Value, prev: Option<&Value>) -> Value {
     let paths = path_components(d);
     let parents = entries(d)
         .filter_map(|a| a["parent"].as_u64())
@@ -247,59 +246,68 @@ fn explain(d: &Value, prev: Option<&Value>) -> Value {
                 .max_by_key(|row| elapsed_ms(row))
         })
     {
-        result["slowest_leaf"] = json!({"path":text(&row["path"]),"elapsed_ms":elapsed_ms(row)});
+        result["slowest_leaf"] = json!({"path":plain(&row["path"]),"elapsed_ms":elapsed_ms(row)});
     }
-
+    result["action"] = json!(action(d));
     result
 }
 
-pub(super) fn run(path: &Path, previous: Option<&Path>, json: bool) -> io::Result<()> {
-    let d = latest(path)?;
-    let prev = match previous {
-        Some(p) => Some(latest(p)?),
-        None => baseline(path, &d),
-    };
-    let result = explain(&d, prev.as_ref());
-    if json {
-        println!("{result}");
-        return Ok(());
-    }
-    if let Some(p) = prev {
-        println!("Wall time  {} → {}", duration(&p), duration(&d));
+fn millis(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
     } else {
-        println!("Wall time  {}", duration(&d));
+        format!("{:.2}s", ms as f64 / 1000.0)
+    }
+}
+
+fn duration(row: &Value) -> String {
+    millis(row["elapsed_ms"].as_u64().unwrap_or_default())
+}
+
+/// Format what [`explain`] returned for a person, one line per entry.
+pub fn lines(result: &Value) -> Vec<String> {
+    let mut out = vec![];
+    let mut line = |s: String| out.push(s);
+    let wall = duration(result);
+    if let Some(previous) = result["previous_ms"].as_u64() {
+        line(format!("Wall time  {} → {wall}", millis(previous)));
+    } else {
+        line(format!("Wall time  {wall}"));
     }
     if let Some(rows) = result["critical_path"]["activities"].as_array() {
-        println!(
+        line(format!(
             "Critical path through reported waits ({}ms excluding waits)",
             result["critical_path"]["work_ms"]
-        );
+        ));
         for step in rows.iter().rev().take(8).rev() {
-            println!("  {}  {}ms", text(&step["path"]), step["work_ms"]);
+            line(format!("  {}  {}ms", plain(&step["path"]), step["work_ms"]));
         }
     }
     let chain = result["observed_path"].as_array().unwrap();
     if !chain.is_empty() {
-        println!("Observed finish path (timing estimate)");
+        line("Observed finish path (timing estimate)".into());
         for item in chain.iter().rev().take(8).rev() {
-            println!("  {}  {}", text(&item["path"]), duration(item));
+            line(format!("  {}  {}", plain(&item["path"]), duration(item)));
         }
     } else if let Some(name) = result["slowest_leaf"]["path"].as_str() {
-        println!(
+        line(format!(
             "Longest leaf  {name}  {}",
             duration(&result["slowest_leaf"])
-        );
+        ));
     }
     if result["timing_incomplete"] == true {
-        println!("Incomplete timeline");
+        line("Incomplete timeline".into());
     }
     for row in result["changes"].as_array().unwrap() {
         let delta = i128::from(row["elapsed_ms"].as_u64().unwrap())
             - i128::from(row["previous_ms"].as_u64().unwrap());
-        println!("{delta:+}ms  {}", text(&row["path"]));
+        line(format!("{delta:+}ms  {}", plain(&row["path"])));
     }
     if let Some(row) = result["changes"].get(0)
-        && let (Some(old), Some(new)) = (result["previous_ms"].as_u64(), elapsed_ms(&d))
+        && let (Some(old), Some(new)) = (
+            result["previous_ms"].as_u64(),
+            result["elapsed_ms"].as_u64(),
+        )
         && let Some(last) = chain.last()
         && row["path"] != last["path"]
         && old >= new
@@ -309,26 +317,26 @@ pub(super) fn run(path: &Path, previous: Option<&Path>, json: bool) -> io::Resul
             .saturating_sub(row["elapsed_ms"].as_u64().unwrap())
             > old - new
     {
-        println!(
+        line(format!(
             "Wall time fell by {}ms. {} still finished last.",
             old - new,
-            text(&last["path"])
-        );
+            plain(&last["path"])
+        ));
     }
     for row in result["waits"].as_array().unwrap() {
-        println!(
+        line(format!(
             "{} waits for {}",
-            text(&row["activity"]),
-            text(&row["waiting_for"])
-        );
+            plain(&row["activity"]),
+            plain(&row["waiting_for"])
+        ));
     }
     for row in result["downstream_of_failure"].as_array().unwrap() {
-        println!("Waited on failed work  {}", text(row));
+        line(format!("Waited on failed work  {}", plain(row)));
     }
-    if let Some(action) = action(&d) {
-        println!("{action}");
+    if let Some(action) = result["action"].as_str() {
+        line(action.into());
     }
-    Ok(())
+    out
 }
 
 #[cfg(test)]
@@ -337,7 +345,6 @@ mod tests {
     #[test]
     fn capacity_is_a_wait_without_a_human_prompt() {
         let mut d = json!({"activities":[{"id":2,"label":"build","state":"running","metrics":{"capacity_wait":1,"ahead":3}}]});
-        assert_eq!(summary(&d)["reason"], "capacity");
         assert_eq!(diagnosis(&d)["waits"][0]["metrics"]["ahead"], 3);
         d["activities"][0]["state"] = json!("failed");
         assert_eq!(diagnosis(&d)["waits"], json!([]));
@@ -366,5 +373,24 @@ mod tests {
     fn follows_waits_even_after_resume_and_handles_cycles() {
         let d = json!({"activities":[{"id":2,"label":"a","state":"failed"},{"id":3,"label":"b","waited_on":[2,4]},{"id":4,"label":"c","on":3}]});
         assert_eq!(diagnosis(&d)["downstream_of_failure"], json!(["b", "c"]));
+    }
+    #[test]
+    fn baselines_need_the_same_work_and_a_success() {
+        let run = json!({"run":{"label":"mise"},"activities":[{"id":2,"parent":1,"label":"lint"}]});
+        let mut old = run.clone();
+        assert!(!comparable_runs(&run, &old), "unfinished");
+        old["exit_code"] = json!(0);
+        assert!(comparable_runs(&run, &old));
+        old["activities"][0]["label"] = json!("test");
+        assert!(!comparable_runs(&run, &old));
+    }
+    #[test]
+    fn lines_show_the_change_from_the_baseline() {
+        let old = json!({"exit_code":0,"elapsed_ms":900,"activities":[{"id":2,"label":"lint","start_ms":0,"elapsed_ms":900}]});
+        let new = json!({"exit_code":1,"elapsed_ms":2500,"activities":[{"id":2,"label":"lint","state":"failed","start_ms":0,"elapsed_ms":2500}]});
+        let lines = lines(&explain(&new, Some(&old)));
+        assert_eq!(lines[0], "Wall time  900ms → 2.50s");
+        assert!(lines.contains(&"+1600ms  lint".to_owned()), "{lines:?}");
+        assert!(lines.last().unwrap().starts_with("Check the failed step"));
     }
 }

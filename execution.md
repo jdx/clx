@@ -110,6 +110,10 @@ The final summary ranks leaf work after subtracting reported waits.
 The timing estimate doesn't establish dependencies.
 Older recordings without start times show the longest leaf instead.
 
+A Rust host can explain its own run without a recording. Pass
+`Session::snapshot` or `snapshot::latest` to `clx::execution::explain::explain`,
+with an earlier run to report changes, and print the result with `lines`.
+
 `waiting` matches an explicit dependency or a reported capacity wait.
 For example, Entrepôt reports a queue position while it waits for a slot.
 `quiet` matches 30 seconds without

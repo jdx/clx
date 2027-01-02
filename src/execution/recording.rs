@@ -80,6 +80,22 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The newest earlier recording here that [`explain`](super::explain::explain)
+/// can compare `run` with, where `run` is the last snapshot of the recording `path`.
+/// `None` if there is no such run or `path` is not one of this directory's recordings.
+pub fn baseline(path: &Path, run: &serde_json::Value) -> Option<serde_json::Value> {
+    let files = list().ok()?;
+    let target = path.canonicalize().ok()?;
+    let index = files
+        .iter()
+        .position(|p| p == path || p.canonicalize().ok().as_ref() == Some(&target))?;
+    files
+        .iter()
+        .skip(index + 1)
+        .filter_map(|p| super::snapshot::latest(p).ok())
+        .find(|previous| super::explain::comparable_runs(run, previous))
+}
+
 // No reader can observe a new recording before the writer holds the lock.
 // A hard link publishes the same locked inode without replacing any existing run.
 fn create_locked(path: &Path) -> io::Result<File> {
