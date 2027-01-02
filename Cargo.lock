@@ -114,7 +114,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "clx"
-version = "4.3.0"
+version = "4.4.0"
 dependencies = [
  "clx-protocol",
  "console",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "clx-protocol"
-version = "4.3.0"
+version = "4.4.0"
 dependencies = [
  "libc",
  "serde",
