@@ -132,13 +132,24 @@ pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
         })
         .collect();
     // A task can carry on after a step failed, and then fail for a reason of its own.
-    let listed: HashSet<_> = all.iter().filter_map(|a| a["id"].as_u64()).collect();
-    let around: Vec<_> = entries(&data)
-        .filter(|a| failed(a))
-        .filter_map(|a| Some((a, a["id"].as_u64().filter(|id| !listed.contains(id))?)))
-        .take(MAX_FAILURES)
-        .map(|(a, id)| json!({"id": id, "path": names.get(&id), "detail": a["detail"], "log": a["log"]}))
-        .collect();
+    // At most 16 levels around each of the steps shown, so none has to be left out.
+    let mut around = std::collections::BTreeMap::new();
+    for a in all.iter().take(MAX_FAILURES) {
+        let mut parent = a["parent"].as_u64();
+        for _ in 0..16 {
+            let Some((id, task)) = parent.and_then(|id| Some((id, by_id.get(&id)?))) else {
+                break;
+            };
+            if failed(task) && !all.iter().any(|a| a["id"] == id) {
+                around.insert(
+                    id,
+                    json!({"id": id, "path": names.get(&id), "detail": task["detail"], "log": task["log"]}),
+                );
+            }
+            parent = task["parent"].as_u64();
+        }
+    }
+    let around: Vec<_> = around.into_values().collect();
     if json {
         println!(
             "{}",

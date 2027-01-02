@@ -543,3 +543,30 @@ fn a_failure_comes_with_the_end_of_its_log() {
             .ends_with("quick")
     );
 }
+
+#[test]
+fn every_failed_task_around_a_step_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let script = r#"p=root
+        for i in 1 2 3 4 5 6 7 8 9; do "$CLX" start --id t$i --parent $p t$i; p=t$i; done
+        "$CLX" start --id step --parent t9 step; "$CLX" finish step failure
+        for i in 9 8 7 6 5 4 3 2 1; do "$CLX" finish t$i failure; done; exit 1"#;
+    cli(home)
+        .args([
+            "run",
+            "--history",
+            "--format",
+            "agent",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap();
+    let out = json(home, &["failure", "--last"]);
+    assert_eq!(out["failures"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["around"].as_array().unwrap().len(), 9, "{out}");
+    assert_eq!(out["omitted"], 0);
+}
