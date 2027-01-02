@@ -223,7 +223,11 @@ fn run() -> io::Result<i32> {
         let transition = last_state != Some(state) || last_phase.as_ref() != Some(&phase);
         last_phase = Some(phase);
         last_state = Some(state);
-        let line = render::plain(&run, t);
+        let line = if format == Format::Ci {
+            render::ci(&run, t)
+        } else {
+            render::plain(&run, t)
+        };
 
         let cadence = if format == Format::Agent { 30 } else { 10 };
         let milestone =

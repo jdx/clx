@@ -86,7 +86,25 @@ fn status(run: &Run, t: u32) -> String {
     }
 }
 
+const BAR: usize = 15;
+
+/// One line for a log that can only be appended to, with a bar where the total is known.
+pub fn ci(run: &Run, t: u32) -> String {
+    match run.percent() {
+        Some(percent) => {
+            let filled = usize::from(percent.min(100)) * BAR / 100;
+            let bar = "█".repeat(filled) + &"░".repeat(BAR - filled);
+            line(run, t, &format!("{bar} {percent:>3}%  "))
+        }
+        None => plain(run, t),
+    }
+}
+
 pub fn plain(run: &Run, t: u32) -> String {
+    line(run, t, "")
+}
+
+fn line(run: &Run, t: u32, bar: &str) -> String {
     let tag = match run.focus().state {
         State::Running => "running",
         State::Waiting { .. } => "waiting",
@@ -94,7 +112,7 @@ pub fn plain(run: &Run, t: u32) -> String {
         State::Done => "done",
         State::Failed => "failed",
     };
-    format!("{}  {tag:<7}  {}", time(t), status(run, t))
+    format!("{}  {tag:<7}  {bar}{}", time(t), status(run, t))
 }
 
 /// Snapshot for a simulated timeline.

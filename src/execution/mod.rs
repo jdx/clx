@@ -188,6 +188,8 @@ impl Run {
     }
 }
 #[cfg(any(unix, windows))]
+pub mod ci_summary;
+#[cfg(any(unix, windows))]
 pub mod explain;
 #[cfg(any(unix, windows))]
 mod history;

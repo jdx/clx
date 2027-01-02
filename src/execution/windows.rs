@@ -239,7 +239,15 @@ pub fn run(
                 if rex && format == Format::Terminal {
                     let _ = write!(io::stderr(), "{}", render::rex(&session.run));
                 }
-                let _ = writeln!(io::stderr(), "{}", render::plain(&session.run, t));
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    if format == Format::Ci {
+                        render::ci(&session.run, t)
+                    } else {
+                        render::plain(&session.run, t)
+                    }
+                );
                 if let Some(detail) = if code.is_some() {
                     session.history.summary(&session.run, t)
                 } else {
@@ -258,6 +266,7 @@ pub fn run(
                 };
         }
         if let Some(code) = code {
+            super::ci_summary::write_session(&session, t, code);
             return Ok(code);
         }
         std::thread::sleep(Duration::from_millis(25));
