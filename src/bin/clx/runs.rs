@@ -1,5 +1,4 @@
 //! Read-only commands. Captured labels and details are data, not terminal markup.
-pub(super) mod explain;
 use super::invalid;
 #[cfg(unix)]
 pub(super) use clx::execution::recording;
@@ -15,6 +14,9 @@ pub(super) mod recording {
         }
         Ok(p.to_owned())
     }
+    pub fn baseline(_: &Path, _: &Value) -> Option<Value> {
+        None
+    }
 }
 use serde_json::{Value, json};
 use std::{
@@ -26,157 +28,12 @@ use std::{
     time::Duration,
 };
 
-const MAX: u64 = 32 * 1024 * 1024;
-
-fn parse(bytes: &[u8]) -> io::Result<Value> {
-    let data: Value = serde_json::from_slice(bytes).map_err(|_| invalid("invalid snapshot"))?;
-    if data["schema"] != "clx.run.v1" {
-        return Err(invalid("expected --format jsonl snapshots"));
-    }
-    Ok(data)
-}
-
-pub fn latest(path: &Path) -> io::Result<Value> {
-    // Bound the initial read for one-shot callers. A watcher can wait
-    // longer if the writer is still alive.
-    read_latest(&File::open(path)?)
-}
-
-fn read_latest(file: &File) -> io::Result<Value> {
-    for _ in 0..50 {
-        if let Some(data) = last_complete(file)? {
-            return Ok(data);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    last_complete(file)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no complete snapshot yet"))
-}
-
-fn last_complete(file: &File) -> io::Result<Option<Value>> {
-    let before = file.metadata()?;
-    let end = before.len();
-    // Most samples fit in a single read. Ignore the unfinished last line,
-    // then grow only until we have a complete preceding snapshot.
-    let mut size = 8192;
-    let mut tail = Vec::new();
-    loop {
-        let start = end.saturating_sub(size);
-        // One positional read cannot splice together bytes from before
-        // and after truncation. On a short read, re-sample the file size.
-        tail.resize((end - start) as usize, 0);
-        #[cfg(unix)]
-        let read = std::os::unix::fs::FileExt::read_at(file, &mut tail, start)?;
-        #[cfg(windows)]
-        let read = std::os::windows::fs::FileExt::seek_read(file, &mut tail, start)?;
-        if read != tail.len() {
-            return Ok(None);
-        }
-        let mut lines = tail.rsplit(|b| *b == b'\n');
-        lines.next();
-        if let Some(line) = lines.next()
-            && (start == 0 || lines.next().is_some())
-        {
-            return match parse(line) {
-                Ok(value) => Ok(Some(value)),
-                Err(e) => {
-                    let after = file.metadata()?;
-                    if after.len() != end || after.modified()? != before.modified()? {
-                        return Ok(None);
-                    }
-                    Err(e)
-                }
-            };
-        }
-        if start == 0 {
-            return Ok(None);
-        }
-        if size >= MAX {
-            return Err(invalid("no complete snapshot within 32 MiB"));
-        }
-        size *= 2;
-    }
-}
-
-fn text(v: &Value) -> String {
-    v.as_str()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect()
-}
-
-fn entries(data: &Value) -> impl Iterator<Item = &Value> {
-    data["activities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(4096)
-}
-
-fn paths(data: &Value) -> BTreeMap<u64, String> {
-    path_components(data)
-        .into_iter()
-        .map(|(id, parts)| (id, parts.join(" → ")))
-        .collect()
-}
-
-fn path_components(data: &Value) -> BTreeMap<u64, Vec<String>> {
-    let index: BTreeMap<_, _> = entries(data)
-        .filter_map(|a| Some((a["id"].as_u64()?, a)))
-        .collect();
-    index
-        .keys()
-        .map(|&key| {
-            let mut labels = vec![];
-            let mut current = key;
-            while let Some(node) = index.get(&current) {
-                if labels.len() == 16 {
-                    break;
-                }
-                labels.push(text(&node["label"]));
-                let Some(parent) = node["parent"].as_u64() else {
-                    break;
-                };
-                current = parent;
-            }
-            labels.reverse();
-            (key, labels)
-        })
-        .collect()
-}
-
-fn elapsed_ms(a: &Value) -> Option<u64> {
-    a["elapsed_ms"]
-        .as_u64()
-        .or_else(|| a["elapsed_s"].as_u64().map(|s| s.saturating_mul(1000)))
-}
-
-pub fn slowest(data: &Value, n: usize) -> Vec<Value> {
-    let paths = paths(data);
-    let mut rows: Vec<_> = entries(data)
-        .filter(|a| elapsed_ms(a).is_some())
-        .map(|a| {
-            let path = paths.get(&a["id"].as_u64().unwrap_or_default());
-            json!({"id": a["id"],"path":path,"elapsed_s":a["elapsed_s"],
-                "elapsed_ms":a["elapsed_ms"], "metrics":a["metrics"],"state":a["state"]})
-        })
-        .collect();
-    if rows.is_empty() {
-        // Early v1 snapshots only stored timings in the pre-ranked report.
-        return data["report"]["slowest"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(n)
-            .cloned()
-            .collect();
-    }
-    rows.sort_by_key(|a| std::cmp::Reverse(elapsed_ms(a)));
-    rows.truncate(n);
-    rows
-}
+use clx::execution::explain;
+use clx::execution::snapshot::{
+    MAX, capacity_wait, elapsed_ms, entries, last_complete, parse, path_components, paths,
+    read_latest, text,
+};
+pub(super) use clx::execution::snapshot::{action, latest, slowest};
 
 fn list(json: bool) -> io::Result<()> {
     let mut rows = vec![];
@@ -206,31 +63,6 @@ fn list(json: bool) -> io::Result<()> {
         println!("{}", Value::Array(rows))
     }
     Ok(())
-}
-
-pub fn action(data: &Value) -> Option<&'static str> {
-    if data["exit_code"] == 0 || data["run"]["state"] == "done" {
-        None
-    } else if data["requires_human"] == true {
-        Some("Ask the operator to resolve the blocked activity")
-    } else if entries(data).any(|a| a["state"] == "failed")
-        || data["exit_code"].as_i64().is_some_and(|n| n != 0)
-        || data["run"]["state"] == "failed"
-    {
-        Some("Check the failed step and the command's stderr before retrying")
-    } else if data["exit_code"].is_null()
-        && data["report"]["stalls"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty())
-    {
-        Some("Inspect the stalled transfer and its waiting tasks")
-    } else {
-        None
-    }
-}
-
-fn capacity_wait(a: &Value) -> bool {
-    a["state"] == "running" && a["metrics"]["capacity_wait"] == 1
 }
 
 fn summary(data: &Value) -> Value {
@@ -610,7 +442,19 @@ pub fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> io::Resul
     match command {
         "explain" => {
             let previous = targets.get(1).map(|p| recording::resolve(p)).transpose()?;
-            explain::run(&path, previous.as_deref(), json)?;
+            let run = latest(&path)?;
+            let previous = match previous {
+                Some(p) => Some(latest(&p)?),
+                None => recording::baseline(&path, &run),
+            };
+            let result = explain::explain(&run, previous.as_ref());
+            if json {
+                println!("{result}");
+            } else {
+                for line in explain::lines(&result) {
+                    println!("{line}");
+                }
+            }
         }
         "replay" => replay(&path, json)?,
         "watch" => watch(&path, &until, json)?,
@@ -636,5 +480,11 @@ mod tests {
         assert_eq!(first["waiting_for"], "compile");
         assert_eq!(second["waiting_for"], "lint");
         assert_ne!(first["on"], second["on"]);
+    }
+
+    #[test]
+    fn a_capacity_wait_is_the_reason() {
+        let data = json!({"activities":[{"id":2,"label":"build","state":"running","metrics":{"capacity_wait":1}}]});
+        assert_eq!(summary(&data)["reason"], "capacity");
     }
 }

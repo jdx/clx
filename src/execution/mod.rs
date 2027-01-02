@@ -188,11 +188,15 @@ impl Run {
     }
 }
 #[cfg(any(unix, windows))]
+pub mod explain;
+#[cfg(any(unix, windows))]
 mod history;
 #[cfg(any(unix, windows))]
 pub mod protocol;
 #[cfg(unix)]
 pub mod recording;
+#[cfg(any(unix, windows))]
+pub mod snapshot;
 #[cfg(windows)]
 pub mod windows;
 

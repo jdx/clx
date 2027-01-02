@@ -289,7 +289,7 @@ pub fn inspect(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         .flatten()
         .filter_map(|item| item["id"].as_u64())
         .collect::<std::collections::HashSet<_>>();
-    data["dependencies"] = super::runs::explain::diagnosis(&data);
+    data["dependencies"] = clx::execution::explain::diagnosis(&data);
     let action = super::runs::action(&data);
     data["action"] = serde_json::json!(action);
     let order: std::collections::HashMap<_, _> = data["report"]["failure_ids"]
