@@ -641,7 +641,11 @@ struct SignalMonitor {
 }
 
 impl SignalMonitor {
-    fn start(pid: libc::pid_t, mut signals: signal_hook::iterator::Signals) -> io::Result<Self> {
+    fn start(
+        pid: libc::pid_t,
+        mut signals: signal_hook::iterator::Signals,
+        grace: Duration,
+    ) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(SignalState::default()));
         let shared = state.clone();
         let worker = std::thread::Builder::new()
@@ -669,7 +673,7 @@ impl SignalMonitor {
                             None
                         }
                     } else if let Some(sig) = cancel {
-                        control.cancel = Some((sig, Instant::now() + Duration::from_secs(2)));
+                        control.cancel = Some((sig, Instant::now() + grace));
                         Some(sig)
                     } else {
                         stop.then_some(libc::SIGSTOP)
@@ -789,7 +793,7 @@ fn execute(
         foreground.enable_writes()?;
         let stdout = child.stdout.take().map(reader).transpose()?;
         let stderr = child.stderr.take().map(reader).transpose()?;
-        let monitor = SignalMonitor::start(child.id() as _, signals)?;
+        let monitor = SignalMonitor::start(child.id() as _, signals, Duration::from_secs(2))?;
         Ok((stdout, stderr, monitor))
     })();
     let (mut stdout, mut stderr, monitor) = match setup {
@@ -817,7 +821,7 @@ fn execute(
         )?;
         if let Some(bridge) = &mut bridge {
             if result.is_none() {
-                bridge.input(child.id() as libc::pid_t);
+                bridge.input();
             }
             bridge.output(&mut display, result.is_some());
         }

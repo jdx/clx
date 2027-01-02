@@ -199,6 +199,15 @@ pub fn run(args: Vec<OsString>) -> io::Result<i32> {
         .unwrap_or(&program)
         .to_string_lossy()
         .into_owned();
+    #[cfg(unix)]
+    let mut command = if pty && protocol::descriptor().is_none() {
+        let mut session = Command::new(std::env::current_exe()?);
+        session.arg("__pty-job").arg(program);
+        session
+    } else {
+        Command::new(program)
+    };
+    #[cfg(windows)]
     let mut command = Command::new(program);
     command.args(args);
     #[cfg(windows)]

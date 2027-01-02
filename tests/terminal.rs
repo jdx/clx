@@ -13,6 +13,7 @@ enum Action {
     Shell,
     Pty,
     PtyResume,
+    PtyHandler,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -34,7 +35,7 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     command.env_remove("CLX_PROGRESS_FD");
     if action == Action::Shell {
         command.args(["--norc", "-imc", script]);
-    } else if matches!(action, Action::Pty | Action::PtyResume) {
+    } else if matches!(action, Action::Pty | Action::PtyResume | Action::PtyHandler) {
         command.env("AI_AGENT", "1");
         command.args(["run", "--pty", "--", "sh", "-ec", script]);
     } else {
@@ -71,12 +72,15 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         // SAFETY: this is the unreaped host we just spawned.
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
     }
-    if action == Action::PtyResume {
+    if matches!(action, Action::PtyResume | Action::PtyHandler) {
         if rx.recv_timeout(Duration::from_secs(4)).is_err() {
             let _ = child.kill();
             panic!("PTY worker did not start");
         }
         writer.write_all(&[26]).unwrap();
+        if action == Action::PtyHandler {
+            writeln!(writer, "continue").unwrap();
+        }
     }
     if matches!(action, Action::Resume | Action::PtyResume) {
         let pid = child.process_id().unwrap() as i32;
@@ -340,4 +344,16 @@ fn pty_keeps_raw_newlines_and_drains_final_burst() {
     assert_eq!(code, 0);
     assert!(out.contains("\x1b[3G\nX"));
     assert_eq!(out.matches('Q').count(), 65536);
+}
+
+#[test]
+fn pty_respects_custom_suspend_dispositions() {
+    for (handler, expected) in [("echo handled; exit 0", "handled"), ("", "ignored")] {
+        let (code, out) = terminal(
+            &format!("trap '{handler}' TSTP; echo worker-ready; read -r answer; echo ignored"),
+            Action::PtyHandler,
+        );
+        assert_eq!(code, 0, "{out:?}");
+        assert!(out.contains(expected), "{out:?}");
+    }
 }

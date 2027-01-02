@@ -65,7 +65,7 @@ impl Bridge {
         Ok(Restore(self.original.clone()))
     }
 
-    pub fn input(&mut self, pid: libc::pid_t) {
+    pub fn input(&mut self) {
         let size = console::Term::stderr().size();
         if size != self.size {
             // SAFETY: synchronous ioctl reads one initialized winsize.
@@ -96,26 +96,6 @@ impl Bridge {
                 }
             }
         }
-        // A session leader's orphaned group discards terminal SIGTSTP.
-        // Stop that group explicitly, leaving nested job control and raw
-        // programs to handle their own input.
-        if !self.pending.is_empty()
-            && let Ok(mode) = termios::tcgetattr(&self.master)
-            && mode.local_flags.contains(termios::LocalFlags::ISIG)
-        {
-            let suspend = mode.control_chars[libc::VSUSP];
-            if suspend != libc::_POSIX_VDISABLE && self.pending.contains(&suspend) {
-                // SAFETY: the master is open and pid is the unreaped child.
-                let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-                if foreground <= 0 || foreground == pid {
-                    // SAFETY: pid is also the child's process group.
-                    if unsafe { libc::kill(-pid, libc::SIGSTOP) } == 0 {
-                        self.pending.retain(|b| *b != suspend);
-                        return;
-                    }
-                }
-            }
-        }
         if !self.pending.is_empty()
             && let Ok(n) = self.master.write(&self.pending)
         {
@@ -142,9 +122,11 @@ impl Bridge {
         // PTY FIONREAD can undercount a final burst waiting in the line
         // discipline. Allow a few more bounded reads without waiting for
         // inherited slave descriptors to close.
-        drain_bytes(&mut self.master, 32 * 8192, &mut consume);
         if finished {
-            for _ in 0..3 {
+            // Read at least the visible backlog regardless of sink speed.
+            drain(&mut self.master, true, &mut consume);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
                 let mut poll = libc::pollfd {
                     fd: self.master.as_raw_fd(),
                     events: libc::POLLIN,
@@ -157,7 +139,12 @@ impl Bridge {
                     break;
                 }
                 drain_bytes(&mut self.master, 32 * 8192, &mut consume);
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
+        } else {
+            drain_bytes(&mut self.master, 32 * 8192, &mut consume);
         }
     }
 }
@@ -168,5 +155,56 @@ fn winsize((ws_row, ws_col): (u16, u16)) -> libc::winsize {
         ws_col,
         ws_xpixel: 0,
         ws_ypixel: 0,
+    }
+}
+
+// Keep the controlling session leader alive as parent of a separate job.
+// In an orphaned group the kernel discards default-action SIGTSTP, while
+// synthesizing SIGSTOP would bypass a program's custom signal handlers.
+impl Host {
+    #[doc(hidden)]
+    pub fn run_pty_job(mut command: Command) -> io::Result<u8> {
+        let mut foreground = Foreground::current();
+        // SAFETY: query the session of this process.
+        if !foreground.transferred || unsafe { libc::getsid(0) != libc::getpid() } {
+            return Err(io::Error::other("expected a foreground PTY session leader"));
+        }
+        let signals = signal_hook::iterator::Signals::new([
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGTSTP,
+        ])?;
+        command.process_group(0);
+        // SAFETY: only async-signal-safe functions run between fork and exec.
+        unsafe {
+            command.pre_exec(|| set_foreground(libc::STDIN_FILENO, libc::getpid()));
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return launch_error(error),
+        };
+        // Give the inner monitor time to reap the group before the outer
+        // supervisor enforces its own two-second cancellation deadline.
+        let monitor = match SignalMonitor::start(child.id() as _, signals, Duration::from_secs(1)) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                // SAFETY: the child is unreaped and leads its own group.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let mut display = Display::default();
+        loop {
+            if let Some(status) =
+                foreground.poll(&mut child, &mut display, &monitor, &mut None, None)?
+            {
+                return Ok(code(status));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

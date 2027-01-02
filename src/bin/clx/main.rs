@@ -62,6 +62,13 @@ fn invalid(msg: &str) -> io::Error {
 fn run() -> io::Result<i32> {
     let mut argv = env::args_os().skip(1);
     let cmd = argv.next();
+    #[cfg(unix)]
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("__pty-job")) {
+        let mut job =
+            std::process::Command::new(argv.next().ok_or_else(|| invalid("missing PTY job"))?);
+        job.args(argv);
+        return clx::execution::Host::run_pty_job(job).map(i32::from);
+    }
     if matches!(
         cmd.as_deref().and_then(|s| s.to_str()),
         Some("-V" | "--version")
