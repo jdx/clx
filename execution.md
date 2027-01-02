@@ -49,10 +49,12 @@ clx replay --last
 clx compare --last --previous
 ```
 
+IDs work from any directory. `--last` and `--previous` look only at runs started
+in the current one, and `clx ls --all` lists the runs from every directory.
+
 With mise's recording support, try `CLX_HISTORY=1 mise run lint`.
 Use the `clx_run_id` in `mise tasks history lint --json` to select the
-right run even when another task starts. From the same working directory,
-replace `--last` with the ID. The read commands also accept a path to a
+right run even when another task starts. Replace `--last` with the ID. The read commands also accept a path to a
 `--format jsonl` snapshot file. A raw worker event file has a different format.
 
 For a running command, an agent can wait in a second shell.
@@ -78,14 +80,49 @@ add up to more than the run duration. A missing counter is distinct from zero.
 
 History is off by default. It stores public activity labels, details, counts,
 metrics, timings and the exit status. The recorder leaves command arguments,
-environment variables, stdout and stderr out of the recording. Keep secrets
+environment variables, stdout and stderr out of the recording. It does store
+the directory the run started in, its process ID and the paths of any logs that
+tools report. Keep secrets
 out of every public field, including metric names. The default location is
 `$XDG_STATE_HOME/clx` or `~/.local/state/clx`. Set `CLX_HISTORY_DIR` to an
 absolute directory to override it. Each working directory gets a private
 subdirectory. Files use mode 0600. Starting a run prunes older files beyond
-the latest 20, skipping active writers. At 8 MiB the writer starts over with
+the latest 20 in that directory, and beyond 512 MiB in all directories
+together, skipping active writers. At 8 MiB the writer starts over with
 a fresh snapshot marked `truncated`. Replay then covers only the retained
 part of the run.
+
+## See what is running, and why a run failed
+
+```sh
+clx ps --json
+clx failure --last
+clx failure 0000000018f6e2d56c44d6c200123752 --lines 80 --json
+```
+
+`clx ps` lists every recorded run on this machine that is still going, from any
+directory. `working` names the steps in progress. The `state` is one of these:
+
+| State | Meaning |
+| --- | --- |
+| `running` | Something changed in the last 30 seconds |
+| `quiet` | Nothing changed for 30 seconds. Many healthy steps report nothing while they work |
+| `waiting` | Nothing is being worked on until a dependency or a free slot comes |
+| `stalled` | A download received no bytes for 15 seconds |
+| `blocked` | It needs a person |
+| `failed` | A step failed and the run is still going |
+
+`quiet_ms` is the time since the last change. Runs that aren't recorded don't show up,
+so set `CLX_HISTORY=1` for the ones you want to follow.
+
+`clx failure` prints the steps that failed, leaving out the tasks that only failed
+because of a step inside them. If the tool reported where it keeps the output, the end
+of that log follows. The output is read from the tool's own file and isn't copied into
+the recording. When a later run has replaced the log, or the file is gone, `clx failure`
+says so instead. It doesn't open logs named by a recording that was copied here from
+somewhere else.
+
+In an activity, `key` is the ID its tool gave it. Numeric IDs count up within one run.
 
 ## Explain a run
 

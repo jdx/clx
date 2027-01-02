@@ -8,6 +8,8 @@ const RECENT: usize = 12;
 
 #[derive(Default)]
 struct Timing {
+    key: String,
+    log: Option<String>,
     waited_on: Vec<u32>,
     wait_since: Option<u64>,
     wait_ms: u64,
@@ -107,6 +109,15 @@ impl History {
         timing.result = frame.result;
     }
 
+    /// The ID the reporting tool gave the activity, to find it again in a recording.
+    pub fn set_key(&mut self, id: u32, key: String) {
+        self.timing.get_mut(&id).unwrap().key = key;
+    }
+
+    pub fn set_log(&mut self, id: u32, log: String) {
+        self.timing.get_mut(&id).unwrap().log = Some(log);
+    }
+
     pub fn annotate(&self, item: &mut Value, t: u32) {
         let Some(m) = self.timing.get(&(item["id"].as_u64().unwrap() as u32)) else {
             return;
@@ -116,6 +127,10 @@ impl History {
         } else {
             t
         };
+        item["key"] = m.key.as_str().into();
+        if let Some(log) = &m.log {
+            item["log"] = log.as_str().into();
+        }
         item["start_ms"] = m.start_ms.into();
         if !m.waited_on.is_empty() {
             item["waited_on"] = json!(m.waited_on);

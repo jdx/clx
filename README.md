@@ -38,7 +38,8 @@ Add `--json` for a compact response suitable for an agent.
 To keep private, per-directory history on Unix, add `--history` to
 `clx run`. Use `clx ls`, `clx replay --last` or `clx compare --last --previous`.
 An agent can use `clx watch --until blocked,failed,finished --json` to wait
-for a change that needs attention. See [run history](execution.md#keep-and-inspect-a-run)
+for a change that needs attention. `clx ps` lists the recorded runs in progress on the
+machine, and `clx failure --last` shows the failed step with the end of its log. See [run history](execution.md#keep-and-inspect-a-run)
 for retention and privacy details.
 
 Run `clx explain --last` to compare a recorded run with its last successful

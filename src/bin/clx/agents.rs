@@ -1,0 +1,265 @@
+//! What is running on this machine, and why a run failed. Logs are only read, never
+//! followed from a file that did not come from a recording here.
+use super::runs::{latest, recording, show, summary};
+use clx::execution::snapshot::{entries, paths, read_latest, text};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+const QUIET_MS: u64 = 30_000;
+const MAX_WORKING: usize = 5;
+const MAX_FAILURES: usize = 8;
+const TAIL: u64 = 256 * 1024;
+
+/// Every recorded run that is still going, in any directory, newest first.
+pub fn ps(json: bool) -> io::Result<()> {
+    let mut rows = vec![];
+    for path in recording::list_all()? {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        // The host holds the lock for as long as it runs.
+        if file.try_lock_shared().is_ok() {
+            continue;
+        }
+        let Ok(data) = read_latest(&file) else {
+            continue;
+        };
+        // The host samples every few seconds while nothing changes.
+        let age = file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .unwrap_or_default();
+        rows.push(live(&data, age));
+    }
+    if json {
+        println!("{}", Value::Array(rows));
+        return Ok(());
+    }
+    if rows.is_empty() {
+        eprintln!("No recorded run is going. Record one with CLX_HISTORY=1.");
+    }
+    for row in rows {
+        println!("{}  {}", text(&row["run_id"]), text(&row["cwd"]));
+        print!("  ");
+        show(&row, false);
+        for step in row["working"].as_array().into_iter().flatten() {
+            if *step != row["activity"] {
+                println!("    working on {}", text(step));
+            }
+        }
+        let more = row["working_count"].as_u64().unwrap_or(0);
+        if more > MAX_WORKING as u64 {
+            println!("    and {} more", more - MAX_WORKING as u64);
+        }
+    }
+    Ok(())
+}
+
+fn live(data: &Value, age: Duration) -> Value {
+    let mut row = summary(data);
+    let quiet = data["report"]["quiet_ms"].as_u64().unwrap_or(0) + age.as_millis() as u64;
+    row["elapsed_s"] = (data["elapsed_s"].as_u64().unwrap_or(0) + age.as_secs()).into();
+    let parents: HashSet<_> = entries(data)
+        .filter(|a| a["state"] != "done")
+        .filter_map(|a| a["parent"].as_u64())
+        .collect();
+    let names = paths(data);
+    let working: Vec<_> = entries(data)
+        .filter(|a| a["state"] == "running" && a["metrics"]["capacity_wait"] != 1)
+        .filter_map(|a| a["id"].as_u64())
+        .filter(|id| !parents.contains(id))
+        .filter_map(|id| names.get(&id))
+        .collect();
+    row["working_count"] = working.len().into();
+    row["working"] = json!(working.iter().take(MAX_WORKING).collect::<Vec<_>>());
+    if row["state"] == "running" {
+        // One step that waits for another does not make the run wait.
+        if working.is_empty() && (row["reason"] == "capacity" || row["on"].is_u64()) {
+            row["state"] = "waiting".into();
+        } else if quiet >= QUIET_MS {
+            row["state"] = "quiet".into();
+        }
+    }
+    row["quiet_ms"] = quiet.into();
+    row["label"] = data["run"]["label"].clone();
+    row["cwd"] = data["cwd"].clone();
+    row["pid"] = data["pid"].clone();
+    row
+}
+
+/// The activities that failed themselves, rather than through a step inside them,
+/// each with the end of its log.
+pub fn failure(path: &Path, lines: usize, json: bool) -> io::Result<()> {
+    let data = latest(path)?;
+    let ended = std::fs::metadata(path)?.modified()?;
+    let by_id: HashMap<_, _> = entries(&data)
+        .filter_map(|a| Some((a["id"].as_u64()?, a)))
+        .collect();
+    let inner: HashSet<_> = entries(&data)
+        .filter(|a| failed(a))
+        .filter_map(|a| a["parent"].as_u64())
+        .collect();
+    let names = paths(&data);
+    let own = recording::is_managed(path);
+    let all: Vec<_> = entries(&data)
+        .filter(|a| failed(a) && !a["id"].as_u64().is_some_and(|id| inner.contains(&id)))
+        .collect();
+    let failures: Vec<_> = all
+        .iter()
+        .take(MAX_FAILURES)
+        .map(|a| {
+            let log = log_of(a, &by_id);
+            let (output, note) = match log {
+                None => (None, None),
+                Some(_) if !own => (None, Some("the recording is not from this machine")),
+                Some(log) => match tail(Path::new(log), lines, ended) {
+                    Ok(output) => (Some(output), None),
+                    Err(note) => (None, Some(note)),
+                },
+            };
+            json!({
+                "id": a["id"], "key": a["key"],
+                "path": a["id"].as_u64().and_then(|id| names.get(&id)),
+                "detail": a["detail"], "log": log, "output": output, "note": note,
+            })
+        })
+        .collect();
+    if json {
+        println!(
+            "{}",
+            json!({
+                "run_id": data["run_id"], "cwd": data["cwd"], "exit_code": data["exit_code"],
+                "failures": failures, "omitted": all.len() - failures.len(),
+            })
+        );
+        return Ok(());
+    }
+    if failures.is_empty() {
+        println!("No failed activities reported");
+    }
+    for f in &failures {
+        let detail = text(&f["detail"]);
+        let sep = if detail.is_empty() { "" } else { "  " };
+        println!("× {}{sep}{detail}", text(&f["path"]));
+        for line in f["output"].as_array().into_iter().flatten() {
+            println!("  {}", line.as_str().unwrap_or_default());
+        }
+        if let Some(log) = f["log"].as_str() {
+            let note = f["note"].as_str().map(|n| format!("  ({n})"));
+            println!("  log {log}{}", note.unwrap_or_default());
+        }
+    }
+    if all.len() > failures.len() {
+        println!("{} more failures", all.len() - failures.len());
+    }
+    Ok(())
+}
+
+fn failed(a: &Value) -> bool {
+    a["state"] == "failed" && a["result"] != "cancelled"
+}
+
+/// The log of an activity, or of the closest one around it that has one.
+fn log_of<'a>(a: &'a Value, by_id: &HashMap<u64, &'a Value>) -> Option<&'a str> {
+    let mut current = a;
+    for _ in 0..16 {
+        if let Some(log) = current["log"].as_str() {
+            return Some(log);
+        }
+        current = by_id.get(&current["parent"].as_u64()?)?;
+    }
+    None
+}
+
+/// The last lines of a log. Tools keep one log per task or hook, so a later run can have
+/// replaced it: then it does not say why this run failed.
+fn tail(log: &Path, lines: usize, ended: SystemTime) -> Result<Vec<String>, &'static str> {
+    let gone = "the log is gone";
+    if !std::fs::metadata(log).map_err(|_| gone)?.is_file() {
+        return Err("the log is not a file");
+    }
+    let mut file = File::open(log).map_err(|_| gone)?;
+    let meta = file.metadata().map_err(|_| gone)?;
+    if meta
+        .modified()
+        .is_ok_and(|at| at > ended + Duration::from_secs(2))
+    {
+        return Err("a later run replaced the log");
+    }
+    let start = meta.len().saturating_sub(TAIL);
+    let mut bytes = vec![];
+    file.seek(SeekFrom::Start(start))
+        .and_then(|_| file.take(TAIL).read_to_end(&mut bytes))
+        .map_err(|_| "the log can't be read")?;
+    let content = String::from_utf8_lossy(&bytes);
+    let content = console::strip_ansi_codes(&content);
+    let all: Vec<_> = content
+        .lines()
+        // The first line is cut off when this starts in the middle.
+        .skip(usize::from(start > 0))
+        // A redrawn line ends up as what was written last.
+        .map(|line| {
+            line.trim_end_matches('\r')
+                .rsplit('\r')
+                .next()
+                .unwrap_or("")
+        })
+        .map(|line| line.chars().filter(|c| *c == '\t' || !c.is_control()))
+        .map(|line| line.take(1000).collect::<String>())
+        .collect();
+    let end = all.iter().rposition(|l| !l.trim().is_empty());
+    let all = &all[..end.map_or(0, |i| i + 1)];
+    Ok(all[all.len().saturating_sub(lines)..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_written_after_the_run_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(&log, "one\n\x1b[31mtwo\x1b[0m\n10%\r20%\nlast\x07\n\n").unwrap();
+        let now = SystemTime::now();
+        assert_eq!(tail(&log, 3, now).unwrap(), ["two", "20%", "last"]);
+        let before = now - Duration::from_secs(60);
+        assert!(tail(&log, 3, before).is_err());
+        assert!(tail(dir.path(), 3, now).is_err());
+    }
+
+    #[test]
+    fn a_quiet_run_is_told_from_one_that_waits() {
+        let run = |activity: Value, quiet: u64| {
+            live(
+                &json!({"focus_id": 2, "report": {"quiet_ms": quiet},
+                "run": {"label": "mise run"}, "activities": [activity]}),
+                Duration::ZERO,
+            )["state"]
+                .clone()
+        };
+        let busy = json!({"id": 2, "label": "build", "state": "running"});
+        assert_eq!(run(busy.clone(), 1_000), "running");
+        assert_eq!(run(busy, 31_000), "quiet");
+        let queued = json!({"id": 2, "label": "build", "state": "running",
+            "metrics": {"capacity_wait": 1}});
+        assert_eq!(run(queued.clone(), 31_000), "waiting");
+        let both = live(
+            &json!({"focus_id": 2, "activities": [queued,
+            {"id": 3, "label": "lint", "state": "running"}]}),
+            Duration::from_secs(4),
+        );
+        assert_eq!(both["elapsed_s"], 4);
+        assert_eq!(both["quiet_ms"], 4_000);
+        assert_eq!(both["state"], "running");
+        assert_eq!(both["working"], json!(["lint"]));
+    }
+}

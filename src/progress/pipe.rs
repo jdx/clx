@@ -155,6 +155,12 @@ impl Frame {
     }
 }
 
+/// Finish an activity, naming the file that holds its output. See [`clx_protocol::finish`].
+#[cfg(any(unix, windows))]
+pub fn finish_with_log(id: &str, result: Completion, log: &std::path::Path) -> io::Result<()> {
+    clx_protocol::finish(id, result, Some(log))
+}
+
 static HOST: OnceLock<String> = OnceLock::new();
 
 /// Opt in to forwarding progress to an inherited CLX/1 pipe before any

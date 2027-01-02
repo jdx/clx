@@ -1,4 +1,6 @@
 #[cfg(any(unix, windows))]
+mod agents;
+#[cfg(any(unix, windows))]
 mod commands;
 #[cfg(any(unix, windows))]
 mod runs;
@@ -14,7 +16,9 @@ const HELP: &str = "clx — one progress display for a process tree
 
 Usage
   clx run [--pty] [--history] [--format MODE] [--events FILE] [--rex] -- COMMAND [ARGS...]
-  clx ls [--json]
+  clx ps [--json]
+  clx ls [--all] [--json]
+  clx failure [FILE|ID|--last] [--lines N] [--json]
   clx inspect FILE|ID|--last [--failures | --slowest N] [--json]
   clx watch [FILE|ID|--last] [--until blocked,failed,stalled,waiting,quiet,finished] [--json]
   clx replay [FILE|ID|--last] [--json]
@@ -33,7 +37,7 @@ Report progress from a child
   clx retry ID
   clx reset ID
   clx metrics ID MESSAGE NAME=COUNT...
-  clx finish ID [success|failure|cached|skipped|cancelled]
+  clx finish ID [success|failure|cached|skipped|cancelled] [--log FILE]
 
 Options
   --format MODE  auto (default), terminal, ci, agent or jsonl
@@ -95,7 +99,7 @@ fn run() -> io::Result<i32> {
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
-        Some(c @ ("explain" | "ls" | "watch" | "compare" | "replay")) => {
+        Some(c @ ("explain" | "ls" | "watch" | "compare" | "replay" | "ps" | "failure")) => {
             return runs::run(c, env::args_os().skip(2)).map(i32::from);
         }
         Some("inspect") => return commands::inspect(env::args_os().skip(2)).map(i32::from),
