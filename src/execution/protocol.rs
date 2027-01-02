@@ -209,7 +209,7 @@ impl Session {
                     return None;
                 }
             }
-            Message { message, .. } => detail = message.clone(),
+            Message { message, .. } => detail = super::single_line(message.clone()),
             Finish { outcome, .. } => {
                 state = if *outcome == Outcome::Success {
                     State::Done
@@ -220,6 +220,9 @@ impl Session {
                 // Only Reset discards it, and finishing never fabricates 100%.
             }
             _ => return None,
+        }
+        if let Some(c) = &mut count {
+            c.unit = super::single_line(std::mem::take(&mut c.unit));
         }
         if state != a.state || count != a.count || detail != a.detail {
             self.history.last_change_ms = self.history.time_ms;

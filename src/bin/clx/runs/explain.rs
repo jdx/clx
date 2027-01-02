@@ -13,7 +13,10 @@ fn roots(d: &Value) -> Vec<String> {
 
 fn baseline(path: &Path, data: &Value) -> Option<Value> {
     let files = recording::list().ok()?;
-    let index = files.iter().position(|p| p == path)?;
+    let target = path.canonicalize().ok()?;
+    let index = files
+        .iter()
+        .position(|p| p == path || p.canonicalize().ok().as_ref() == Some(&target))?;
     let signature = roots(data);
     files
         .iter()
@@ -57,13 +60,14 @@ pub(crate) fn diagnosis(d: &Value) -> Value {
     }
     let mut queue = affected.iter().copied().collect::<Vec<_>>();
     let mut downstream = vec![];
+    let mut listed = BTreeSet::new();
     while let Some(source) = queue.pop() {
         for &id in children.get(&source).into_iter().flatten() {
             if affected.insert(id) {
                 queue.push(id);
-                if downstream.len() < 32 {
-                    downstream.push(names.get(&id));
-                }
+            }
+            if downstream.len() < 32 && listed.insert(id) {
+                downstream.push(names.get(&id));
             }
         }
     }
@@ -180,7 +184,10 @@ fn explain(d: &Value, prev: Option<&Value>) -> Value {
     let mut untimed = false;
     for a in entries(d) {
         let Some(id) = a["id"].as_u64() else { continue };
-        let Some(ms) = elapsed_ms(a) else { continue };
+        let Some(ms) = elapsed_ms(a) else {
+            untimed = true;
+            continue;
+        };
         // An activity with waits has a discontinuous work interval.
         // Its dependencies are represented in the explicit graph instead.
         if parents.contains(&id) || a["wait_ms"].as_u64().unwrap_or(0) > 0 {
@@ -226,12 +233,21 @@ fn explain(d: &Value, prev: Option<&Value>) -> Value {
     let slowest = entries(d)
         .filter(|a| a["id"].as_u64().is_some_and(|id| !parents.contains(&id)))
         .filter(|a| a["wait_ms"].as_u64().unwrap_or(0) == 0)
+        .filter(|a| elapsed_ms(a).is_some())
         .max_by_key(|a| elapsed_ms(a));
     if let Some(item) = slowest
         && let Some(id) = item["id"].as_u64()
     {
         result["slowest_leaf"] =
             json!({"path":paths[&id].join(" → "),"elapsed_ms":elapsed_ms(item)});
+    } else if untimed
+        && let Some(row) = d["report"]["slowest"].as_array().and_then(|rows| {
+            rows.iter()
+                .filter(|row| elapsed_ms(row).is_some())
+                .max_by_key(|row| elapsed_ms(row))
+        })
+    {
+        result["slowest_leaf"] = json!({"path":text(&row["path"]),"elapsed_ms":elapsed_ms(row)});
     }
 
     result
@@ -340,6 +356,11 @@ mod tests {
         let r = explain(&d, None);
         assert_eq!(r["observed_path"].as_array().unwrap().len(), 2);
         assert_eq!(r["observed_path"][1]["path"], "b");
+    }
+    #[test]
+    fn downstream_failures_also_appear_as_dependents() {
+        let d = json!({"activities":[{"id":2,"label":"a","state":"failed"},{"id":3,"label":"b","state":"failed","waited_on":[2]}]});
+        assert_eq!(diagnosis(&d)["downstream_of_failure"], json!(["b"]));
     }
     #[test]
     fn follows_waits_even_after_resume_and_handles_cycles() {

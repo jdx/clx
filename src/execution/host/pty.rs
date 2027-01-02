@@ -61,14 +61,11 @@ impl Bridge {
     pub fn raw(&self) -> io::Result<Restore> {
         let mut raw = self.original.clone();
         termios::cfmakeraw(&mut raw);
-        // Keep the supervisor's own newlines working. The slave translates
-        // the child's output, so avoid translating CRLF a second time.
-        raw.output_flags = self.original.output_flags;
         termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &raw)?;
         Ok(Restore(self.original.clone()))
     }
 
-    pub fn input(&mut self) {
+    pub fn input(&mut self, pid: libc::pid_t) {
         let size = console::Term::stderr().size();
         if size != self.size {
             // SAFETY: synchronous ioctl reads one initialized winsize.
@@ -99,6 +96,26 @@ impl Bridge {
                 }
             }
         }
+        // A session leader's orphaned group discards terminal SIGTSTP.
+        // Stop that group explicitly, leaving nested job control and raw
+        // programs to handle their own input.
+        if !self.pending.is_empty()
+            && let Ok(mode) = termios::tcgetattr(&self.master)
+            && mode.local_flags.contains(termios::LocalFlags::ISIG)
+        {
+            let suspend = mode.control_chars[libc::VSUSP];
+            if suspend != libc::_POSIX_VDISABLE && self.pending.contains(&suspend) {
+                // SAFETY: the master is open and pid is the unreaped child.
+                let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+                if foreground <= 0 || foreground == pid {
+                    // SAFETY: pid is also the child's process group.
+                    if unsafe { libc::kill(-pid, libc::SIGSTOP) } == 0 {
+                        self.pending.retain(|b| *b != suspend);
+                        return;
+                    }
+                }
+            }
+        }
         if !self.pending.is_empty()
             && let Ok(n) = self.master.write(&self.pending)
         {
@@ -107,7 +124,7 @@ impl Bridge {
     }
 
     pub fn output(&mut self, display: &mut Display, finished: bool) {
-        drain(&mut self.master, finished, |bytes| {
+        let mut consume = |bytes: &[u8]| {
             display.output(&mut io::stdout(), bytes);
             self.tail.extend_from_slice(bytes);
             for part in self.tail.split(|&b| b == 27).skip(1) {
@@ -121,7 +138,27 @@ impl Bridge {
             }
             self.tail.drain(..self.tail.len().saturating_sub(8));
             display.partial |= self.alternate;
-        });
+        };
+        // PTY FIONREAD can undercount a final burst waiting in the line
+        // discipline. Allow a few more bounded reads without waiting for
+        // inherited slave descriptors to close.
+        drain_bytes(&mut self.master, 32 * 8192, &mut consume);
+        if finished {
+            for _ in 0..3 {
+                let mut poll = libc::pollfd {
+                    fd: self.master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one initialized pollfd and an open descriptor.
+                if unsafe { libc::poll(&raw mut poll, 1, 10) } <= 0
+                    || poll.revents & libc::POLLIN == 0
+                {
+                    break;
+                }
+                drain_bytes(&mut self.master, 32 * 8192, &mut consume);
+            }
+        }
     }
 }
 

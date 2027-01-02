@@ -817,7 +817,7 @@ fn execute(
         )?;
         if let Some(bridge) = &mut bridge {
             if result.is_none() {
-                bridge.input();
+                bridge.input(child.id() as libc::pid_t);
             }
             bridge.output(&mut display, result.is_some());
         }

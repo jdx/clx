@@ -10,6 +10,30 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Mailslots::CreateMailslotW};
 
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
+
+// Windows delivers these to both console processes. Let the child decide
+// how to exit while the host remains alive to write the final record.
+unsafe extern "system" fn handle_signal(event: u32) -> i32 {
+    i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
+}
+
+struct ConsoleGuard;
+impl ConsoleGuard {
+    fn install() -> Option<Self> {
+        // SAFETY: the callback is static, uses no shared state and never unwinds.
+        (unsafe { SetConsoleCtrlHandler(Some(handle_signal), 1) } != 0).then(|| Self)
+    }
+}
+impl Drop for ConsoleGuard {
+    fn drop(&mut self) {
+        // SAFETY: unregister exactly the handler installed above.
+        unsafe {
+            SetConsoleCtrlHandler(Some(handle_signal), 0);
+        }
+    }
+}
+
 pub fn run(
     mut command: Command,
     label: String,
@@ -20,6 +44,7 @@ pub fn run(
     if format == Format::Jsonl && events.is_none() {
         return Err(io::Error::other("live jsonl requires --events FILE"));
     }
+    let _console = ConsoleGuard::install();
     if clx_protocol::slot().is_some() {
         if events.is_some() {
             return Err(io::Error::other(

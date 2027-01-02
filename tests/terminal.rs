@@ -12,6 +12,7 @@ enum Action {
     Wait,
     Shell,
     Pty,
+    PtyResume,
 }
 
 fn terminal(script: &str, action: Action) -> (u32, String) {
@@ -33,7 +34,7 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
     command.env_remove("CLX_PROGRESS_FD");
     if action == Action::Shell {
         command.args(["--norc", "-imc", script]);
-    } else if action == Action::Pty {
+    } else if matches!(action, Action::Pty | Action::PtyResume) {
         command.env("AI_AGENT", "1");
         command.args(["run", "--pty", "--", "sh", "-ec", script]);
     } else {
@@ -70,7 +71,14 @@ fn terminal(script: &str, action: Action) -> (u32, String) {
         // SAFETY: this is the unreaped host we just spawned.
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
     }
-    if action == Action::Resume {
+    if action == Action::PtyResume {
+        if rx.recv_timeout(Duration::from_secs(4)).is_err() {
+            let _ = child.kill();
+            panic!("PTY worker did not start");
+        }
+        writer.write_all(&[26]).unwrap();
+    }
+    if matches!(action, Action::Resume | Action::PtyResume) {
         let pid = child.process_id().unwrap() as i32;
         loop {
             let mut status = 0;
@@ -311,4 +319,25 @@ echo "got:$value"
     );
     assert_eq!(code, 0, "{out:?}");
     assert!(out.contains("got:answer") && out.contains("1/2"), "{out:?}");
+}
+
+#[test]
+fn pty_suspend_key_stops_and_resumes_the_direct_child() {
+    let (code, out) = terminal(
+        r#"echo worker-ready; read -r answer; echo "got:$answer""#,
+        Action::PtyResume,
+    );
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.contains("got:resumed"), "{out:?}");
+}
+
+#[test]
+fn pty_keeps_raw_newlines_and_drains_final_burst() {
+    let (code, out) = terminal(
+        r#"stty -opost; printf '\033[3G\nX'; awk 'BEGIN{for(i=0;i<65536;i++)printf "Q"}'"#,
+        Action::Pty,
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("\x1b[3G\nX"));
+    assert_eq!(out.matches('Q').count(), 65536);
 }

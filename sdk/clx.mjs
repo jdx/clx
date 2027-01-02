@@ -4,26 +4,20 @@ import { closeSync, fstatSync, openSync, writeSync, constants } from 'node:fs'
 import { Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
 const current = new AsyncLocalStorage()
-// libuv drives the Unix pipe in nonblocking mode. Keep at most one
-// bounded buffer and stop reporting if the host stops draining it.
-let pipe, pendingTimeout
+// Opening the pipe through libuv puts the descriptor in nonblocking
+// mode. Send one record per syscall. Never queue or coalesce writes,
+// and drop this sample if the pipe is full.
+let pipe, pipeFd
 function sendUnix(fd, data) {
   if (!Number.isSafeInteger(fd) || fd < 3) return false
   if (!pipe) {
     if (!fstatSync(fd).isFIFO()) return false
-    pipe = new Socket({ fd, readable: false, writable: true, highWaterMark: 4096 })
+    pipe = new Socket({ fd, readable: false, writable: true })
     pipe.on('error', () => {})
     pipe.unref()
+    pipeFd = fd
   }
-  if (pipe.destroyed || pipe.writableNeedDrain) return false
-  pipe.write(data)
-  if (pipe.writableLength > 0 && !pendingTimeout) {
-    pendingTimeout = setTimeout(() => {
-      pendingTimeout = undefined
-      if (pipe.writableLength > 0) pipe.destroy()
-    }, 50).unref()
-  }
-  return true
+  return fd === pipeFd && !pipe.destroyed && writeSync(fd, data) === data.length
 }
 
 function send(row) {

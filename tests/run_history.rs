@@ -59,6 +59,21 @@ fn nested_snapshots_keep_metrics_outcomes_and_public_data_only() {
     let rows = json(home, &["ls"]);
     assert_eq!(rows.as_array().unwrap().len(), 2);
     let id = rows[0]["id"].as_str().unwrap();
+    let relative = fs::read_dir(home.join("history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join(format!("{id}.jsonl"));
+    let via_path = json(
+        home,
+        &[
+            "explain",
+            relative.strip_prefix(home).unwrap().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(via_path["baseline_id"], rows[1]["id"]);
     let data = json(home, &["inspect", id, "--slowest", "2"]);
     assert_eq!(data["run_id"], id);
     assert_eq!(data["rejected"], 0);
@@ -286,6 +301,9 @@ fn legacy_report_and_full_width_counter_delta() {
         });
         fs::write(home.join(name), format!("{snapshot}\n")).unwrap();
     }
+    let explanation = json(home, &["explain", "old.jsonl"]);
+    assert_eq!(explanation["timing_incomplete"], true);
+    assert_eq!(explanation["slowest_leaf"]["elapsed_ms"], 8000);
     let snapshot = json(home, &["inspect", "old.jsonl", "--slowest", "1"]);
     assert_eq!(
         snapshot["report"]["slowest"],
@@ -368,7 +386,7 @@ fn explain_skips_failed_baselines_and_quiet_ignores_heartbeats() {
     for time in [2, 24, 33] {
         session.feed(
             time,
-            b"{\"event\":\"message\",\"id\":\"a\",\"message\":\"same\"}\n",
+            b"{\"event\":\"message\",\"id\":\"a\",\"message\":\"same\\n\"}\n",
             |_| {},
         );
     }

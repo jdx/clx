@@ -16,7 +16,17 @@ fn standalone_and_nested_sdks_keep_output_and_failure() {
         (
             "sh",
             "-c",
-            r#". sdk/clx.sh; inner() { clx_activity Child echo output; }; clx_activity Parent inner; clx_activity Fail false"#,
+            r#". sdk/clx.sh;
+label=original; id=original; code=original
+inner() {
+    test "$label" = original && test "$id" = original && test "$code" = original || exit 9
+    code=7; id=changed
+    clx_activity Child echo output
+}
+clx_activity Parent inner || exit 8
+set -e
+broken() { false; echo continued; }
+clx_activity Fail broken"#,
         ),
         (
             "python3",
