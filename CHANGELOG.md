@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.0](https://github.com/jdx/clx/compare/v4.3.0...v4.4.0) - 2027-01-02
+
+### Added
+
+- Let Rust hosts explain their own runs ([#221](https://github.com/jdx/clx/pull/221))
+
 ## [4.3.0](https://github.com/jdx/clx/compare/v4.2.0...v4.3.0) - 2027-01-02
 
 ### Added
