@@ -1,11 +1,13 @@
 //! Windows host. Leave all console handles alone and print append-only
 //! milestones, so a redraw cannot overwrite diagnostics or a prompt.
+mod job;
 use super::{Event, Format, State, protocol::Session, render};
+use job::Job;
 use std::{
     fs::File,
     io::{self, Read, Write},
     os::windows::io::FromRawHandle,
-    process::{Child, Command},
+    process::Command,
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
@@ -51,18 +53,13 @@ impl ConsoleGuard {
         }
     }
 
-    fn poll(guard: &mut Option<Self>, child: &mut Child) -> io::Result<Option<i32>> {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(exit(status)));
-        }
-        if let Some(guard) = guard
-            && guard.force(INTERRUPTS.load(Ordering::Relaxed), Instant::now())
-        {
-            child.kill()?;
-            child.wait()?;
-            return Ok(Some(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT));
-        }
-        Ok(None)
+    fn poll(guard: &mut Option<Self>, job: &mut Job) -> io::Result<Option<i32>> {
+        let count = INTERRUPTS.load(Ordering::Relaxed);
+        let interrupted = guard.as_ref().is_some_and(|g| g.initial != count);
+        let force = guard
+            .as_mut()
+            .is_some_and(|g| g.force(count, Instant::now()));
+        job.poll(interrupted, force)
     }
 }
 impl Drop for ConsoleGuard {
@@ -98,7 +95,7 @@ pub fn run(
         {
             command.envs(env);
         }
-        let code = match command.spawn() {
+        let code = match Job::spawn(&mut command) {
             Ok(mut child) => loop {
                 if let Some(code) = ConsoleGuard::poll(&mut console, &mut child)? {
                     break code;
@@ -144,11 +141,11 @@ pub fn run(
     // SAFETY: this is the only owner of the newly created handle.
     let mut pipe = unsafe { File::from_raw_handle(handle) };
     let mut session = Session::new(label);
-    let launch = command
+    command
         .env("CLX_PROGRESS_SLOT", slot)
         .env("CLX_PROTOCOL_VERSION", "1")
-        .env("CLX_PARENT_ID", "root")
-        .spawn();
+        .env("CLX_PARENT_ID", "root");
+    let launch = Job::spawn(&mut command);
     let (mut child, launch_code) = match launch {
         Ok(child) => (Some(child), None),
         Err(error) => (None, Some(launch_error(error)?)),
