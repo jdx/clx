@@ -302,15 +302,17 @@ steps:
   - uses: actions/cache/restore@v5
     with:
       path: .clx-summary
-      key: clx-summary-${{ github.job }}-${{ github.run_id }}
-      restore-keys: clx-summary-${{ github.job }}-
+      key: clx-summary.${{ github.job }}.${{ strategy.job-index }}.${{ github.run_id }}
+      restore-keys: clx-summary.${{ github.job }}.${{ strategy.job-index }}.
   - run: clx run -- ./ci.sh
   - if: github.ref == 'refs/heads/main'
     uses: actions/cache/save@v5
     with:
       path: .clx-summary
-      key: clx-summary-${{ github.job }}-${{ github.run_id }}
+      key: clx-summary.${{ github.job }}.${{ strategy.job-index }}.${{ github.run_id }}
 ```
+
+The key keeps the jobs of a matrix apart, so that each is compared with its own runs.
 
 The comparison uses the median of up to 10 successful runs with the same label and
 top-level steps, and needs at least three. It lists the steps that worked over

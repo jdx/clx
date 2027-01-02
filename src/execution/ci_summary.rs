@@ -6,7 +6,7 @@
 //! Everything shown comes from public activity labels, details and timings.
 use super::{
     explain::{comparable_runs, explain},
-    snapshot::{elapsed_ms, entries, parse, path_components, paths, slowest, text},
+    snapshot::{elapsed_ms, entries, failures, parse, path_components, paths, slowest, text},
 };
 use serde_json::Value;
 use std::{
@@ -49,18 +49,24 @@ pub fn write(data: &Value) -> io::Result<bool> {
         .as_deref()
         .map(|dir| earlier(dir, data, &job))
         .unwrap_or_default();
-    let section = markdown(data, &earlier);
+    // What is there already may lack a line end, or be a block that a blank line ends.
+    let section = format!("\n\n{}", markdown(data, &earlier));
     fs::File::options()
         .create(true)
         .append(true)
-        .open(target)?
-        .write_all(section.as_bytes())?;
+        .open(target)
+        .and_then(|mut file| file.write_all(section.as_bytes()))
+        .map_err(|e| context("write the job summary", &e))?;
     if let Some(dir) = history
         && data["exit_code"] == 0
     {
-        keep(&dir, data, &job)?;
+        keep(&dir, data, &job).map_err(|e| context("keep this run to compare later ones", &e))?;
     }
     Ok(true)
+}
+
+fn context(what: &str, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("unable to {what}: {error}"))
 }
 
 /// For the hosts here. A summary never changes how the command ends.
@@ -71,10 +77,7 @@ pub(super) fn write_session(session: &super::protocol::Session, t: u32, exit: i3
     let mut data = session.snapshot(t);
     super::snapshot::finish(&mut data, exit);
     if let Err(error) = write(&data) {
-        let _ = writeln!(
-            io::stderr(),
-            "clx: unable to write the job summary: {error}"
-        );
+        let _ = writeln!(io::stderr(), "clx: {error}");
     }
 }
 
@@ -143,13 +146,19 @@ pub fn markdown(data: &Value, earlier: &[Value]) -> String {
     ));
     if exit != 0 {
         let failures = failures(data);
-        for (path, detail) in failures.iter().take(8) {
+        let names = paths(data);
+        for a in failures.iter().take(8) {
+            let path = a["id"].as_u64().and_then(|id| names.get(&id));
+            let detail = text(&a["detail"]);
             let detail = if detail.is_empty() {
                 String::new()
             } else {
-                format!(": {}", escape(detail))
+                format!(": {}", escape(&detail))
             };
-            line(format!("- {} failed{detail}", code(path)));
+            line(format!(
+                "- {} failed{detail}",
+                code(path.map_or("", String::as_str))
+            ));
         }
         if failures.len() > 8 {
             line(format!("- and {} more", failures.len() - 8));
@@ -230,7 +239,7 @@ pub fn markdown(data: &Value, earlier: &[Value]) -> String {
             (!parents.contains(&id) && work >= 1000).then(|| (work, wait, text(&a["path"])))
         })
         .collect();
-    if slow.len() > 1 {
+    if !slow.is_empty() {
         let mut slow = slow;
         slow.sort_by_key(|row| std::cmp::Reverse(row.0));
         line("<details><summary>Slowest steps</summary>\n".into());
@@ -251,23 +260,6 @@ pub fn markdown(data: &Value, earlier: &[Value]) -> String {
     out
 }
 
-/// The steps that failed themselves, not the ones around them.
-fn failures(data: &Value) -> Vec<(String, String)> {
-    let failed = |a: &&Value| a["state"] == "failed" && a["result"] != "cancelled";
-    let around: BTreeSet<_> = entries(data)
-        .filter(failed)
-        .filter_map(|a| a["parent"].as_u64())
-        .collect();
-    let names = paths(data);
-    entries(data)
-        .filter(failed)
-        .filter_map(|a| {
-            let id = a["id"].as_u64().filter(|id| !around.contains(id))?;
-            Some((names.get(&id)?.clone(), text(&a["detail"])))
-        })
-        .collect()
-}
-
 /// The whole run and its steps that took over 10 seconds and 25% longer than the median.
 fn slower(data: &Value, earlier: &[Value]) -> Vec<(String, u64, u64)> {
     // A failed run can stop early or retry, so its times say little.
@@ -277,7 +269,12 @@ fn slower(data: &Value, earlier: &[Value]) -> Vec<(String, u64, u64)> {
     let notable = |usual: u64, now: u64| now > usual + 10_000 && now > usual + usual / 4;
     let median = |mut times: Vec<u64>| {
         times.sort_unstable();
-        (times.len() >= ENOUGH).then(|| times[times.len() / 2])
+        let (low, high) = (
+            times.get(times.len().wrapping_sub(1) / 2),
+            times.get(times.len() / 2),
+        );
+        let (low, high) = (low.copied()?, high.copied()?);
+        (times.len() >= ENOUGH).then_some(low + (high - low) / 2)
     };
     let mut rows = vec![];
     let old: Vec<_> = earlier.iter().map(step_times).collect();
@@ -396,6 +393,15 @@ mod tests {
         // Two runs are too few to call anything usual, and noise is left out.
         assert!(!markdown(&run(0, 60_000), &old[..2]).contains("Slower"));
         assert!(!markdown(&run(0, 31_000), &old).contains("Slower"));
+        // The middle of an even number of runs is between two of them.
+        let even: Vec<_> = [10_000, 10_000, 100_000, 100_000]
+            .map(|ms| run(0, ms))
+            .into();
+        let text = markdown(&run(0, 120_000), &even);
+        assert!(
+            text.contains("| <code>lint</code> | 55s | 2m 0s |"),
+            "{text}"
+        );
     }
 
     #[test]

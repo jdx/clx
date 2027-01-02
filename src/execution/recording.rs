@@ -239,6 +239,11 @@ mod tests {
         assert!(!path.with_extension("pending").exists());
         assert_eq!(fs::read(&path).unwrap(), b"first");
         drop(writer);
-        reader.try_lock().unwrap();
+        // A process that another test is starting can hold a copy for a moment.
+        let start = std::time::Instant::now();
+        while reader.try_lock().is_err() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

@@ -40,7 +40,7 @@ fn only_the_outermost_host_writes_a_summary_when_asked() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let text = fs::read_to_string(dir.path().join("summary.md")).unwrap();
     assert!(
-        text.starts_with("before\n### ❌ <code>sh</code> failed after"),
+        text.starts_with("before\n\n\n### ❌ <code>sh</code> failed after"),
         "{text}"
     );
     assert_eq!(text.matches("###").count(), 1, "{text}");
@@ -64,4 +64,19 @@ fn a_summary_that_cannot_be_written_does_not_fail_the_command() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("unable to write the job summary"));
+
+    fs::write(dir.path().join("file"), "").unwrap();
+    let out = clx(dir.path())
+        .env("CLX_SUMMARY", "1")
+        .env("CLX_SUMMARY_HISTORY", dir.path().join("file/history"))
+        .args(["run", "--format", "ci", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("unable to keep this run") && !err.contains("job summary"),
+        "{err}"
+    );
+    assert!(dir.path().join("summary.md").exists());
 }
